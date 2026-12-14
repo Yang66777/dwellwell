@@ -1,0 +1,118 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  activeAlert, alarmAction, applyPreset, energy, home, incidents, initialState, presets,
+  runoff, setRoomMode, sunlight, weather, waterLevel,
+} from '../src/simulation.ts'
+
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, a + ' ≠ ' + b)
+
+test('全屋预设覆盖三间房，手动覆盖只影响当前房间', () => {
+  for (const preset of Object.keys(presets)) {
+    const s = initialState()
+    applyPreset(s, preset)
+    const {living, primary, study} = s.roomModes
+    assert.ok(home[living] && home[primary] && home[study])
+    setRoomMode(s, 'primary', 'reading')
+    assert.deepEqual(s.roomModes, {living, primary: 'reading', study})
+    assert.equal(s.preset, null)
+  }
+})
+
+test('离家后车库关闭，单独操作灯光不撤防，回家不自动开门', () => {
+  const s = initialState()
+  const original = energy(s).load
+  applyPreset(s, 'away')
+  assert.ok(s.armed && s.garageClosed)
+  assert.ok(energy(s).load < original)
+  near(energy(s).screens + energy(s).lights, 0)
+  setRoomMode(s, 'living', 'cinema')
+  assert.ok(s.armed)
+  applyPreset(s, 'home')
+  assert.ok(!s.armed && s.garageClosed)
+})
+
+test('观影屏幕、关灯开帘及水泵用电与基础负载分开计算', () => {
+  const s = initialState()
+  s.baseLoad = 1.2
+  applyPreset(s, 'cinema')
+  near(energy(s).screens, .34)
+  near(energy(s).lights, .036)
+  setRoomMode(s, 'living', 'natural')
+  near(energy(s).screens, .18)
+  s.irrigating = true
+  near(energy(s).load, 1.2 + .18 + .018 + .12)
+})
+
+test('每类安全事件均须先确认再解除，并允许再次触发', () => {
+  for (const incident of Object.keys(incidents)) {
+    const s = initialState()
+    s.incident = incident
+    alarmAction(s, 'confirm')
+    assert.equal(s.alert, 'ready')
+    alarmAction(s, 'trigger')
+    alarmAction(s, 'clear')
+    assert.equal(s.alert, 'pending')
+    alarmAction(s, 'confirm')
+    assert.ok(activeAlert(s))
+    if (incident === 'garage') assert.equal(s.garageClosed, true)
+    alarmAction(s, 'clear')
+    assert.ok(!activeAlert(s))
+    alarmAction(s, 'trigger')
+    assert.equal(s.alert, 'pending')
+  }
+})
+
+test('离家可联动关闭车库，仍需验门解除告警', () => {
+  const s = initialState()
+  s.incident = 'garage'
+  alarmAction(s, 'trigger')
+  applyPreset(s, 'away')
+  assert.equal(s.alert, 'confirmed')
+  assert.equal(s.garageClosed, true)
+})
+
+test('跨主题保留烟雾事件，关灶后减少 1.5 kW', () => {
+  const s = initialState('safety')
+  s.incident = 'smoke'
+  alarmAction(s, 'trigger')
+  s.mode = 'green'
+  const before = energy(s).load
+  applyPreset(s, 'home')
+  assert.equal(s.alert, 'pending')
+  alarmAction(s, 'confirm')
+  near(before - energy(s).load, 1.5)
+})
+
+test('雨水只在雨天收集，暂停和储罐容量限制有效', () => {
+  const s = initialState()
+  s.rainfall = 24
+  near(runoff(s), 0)
+  s.weather = 'rain'
+  near(runoff(s), 26.24)
+  near(energy(s).solar, .624)
+  near(waterLevel(s, 120, 1), 172.48)
+  near(waterLevel(s, 490, 1), 500)
+  s.paused = true
+  near(waterLevel(s, 120, 60), 120)
+  s.irrigating = true
+  s.paused = false
+  s.weather = 'sunny'
+  near(waterLevel(s, 20, 1), 0)
+})
+
+test('检查所有天气、每六分钟的发电与用电平衡', () => {
+  const s = initialState()
+  near(sunlight(6).factor, 0)
+  near(sunlight(18).factor, 0)
+  near(energy(s).solar, 4.8)
+  for (const sky of Object.keys(weather)) {
+    s.weather = sky
+    for (let tenth = 60; tenth <= 180; tenth++) {
+      s.time = tenth / 10
+      const result = energy(s)
+      near(result.grid + result.solar, result.load + result.surplus)
+      assert.equal(result.grid * result.surplus, 0)
+    }
+  }
+})

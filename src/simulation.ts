@@ -1,4 +1,4 @@
-import house from './house.json'
+import house from './house.json' with { type: 'json' }
 
 export const rooms = house.rooms
 export const devices = house.devices
@@ -8,14 +8,15 @@ export type Weather = 'sunny' | 'cloudy' | 'overcast' | 'rain'
 export type AlertState = 'ready' | 'pending' | 'confirmed' | 'cleared'
 export type Incident = 'assistance' | 'smoke' | 'pool' | 'garage'
 export type SmartRoom = 'living' | 'primary' | 'study'
-export type HomeMode = 'home' | 'away' | 'cinema' | 'reading' | 'sleep'
+export type HomeMode = keyof typeof home
+export type Preset = keyof typeof presets
 
 export const modes = {
-  overview: { name: '总览', title: '别墅总览', description: '查看双坡屋顶、花园、泳池和车库，也可以走进室内。', glyph: '⌂', color: '#337d62' },
-  safety: { name: '安全', title: '住宅安全', description: '选择一个事件，在模型中查看报警位置与处置过程。', glyph: '✚', color: '#c65f49' },
+  overview: { name: '总览', title: '别墅总览', description: '切换到户型俯视，叠加温湿度或活动热力图，看看家人最常在哪儿停留。', glyph: '⌂', color: '#337d62' },
+  safety: { name: '安全', title: '住宅安全', description: '模拟厨房烟雾，观察关灶前后烟雾和用电的变化。', glyph: '✚', color: '#c65f49' },
   comfort: { name: '舒适', title: '采光与天气', description: '在客厅观察不同时间的窗影，以及雨天的自然光。', glyph: '☀', color: '#ab761d' },
-  green: { name: '绿色', title: '光伏与雨水', description: '观察屋顶发电、雨水收集及花园灌溉。', glyph: '↯', color: '#327d5b' },
-  smart: { name: '智慧', title: '房间模式', description: '分别设置客厅、主卧和次卧的灯光、窗帘与屏幕。', glyph: '◈', color: '#526bbb' },
+  green: { name: '绿色', title: '光伏与雨水', description: '保持负载不变，切换晴天和雨天，对照电网补电与屋面集水。', glyph: '↯', color: '#327d5b' },
+  smart: { name: '智慧', title: '房间模式', description: '先切换全屋场景，再给主卧单独开电影，看看其他房间是否保持原样。', glyph: '◈', color: '#526bbb' },
 } satisfies Record<Mode, { name: string; title: string; description: string; glyph: string; color: string }>
 
 export const layers = {
@@ -38,14 +39,26 @@ export const home = {
   away: { label: '离开', brightness: 0, kelvin: 4100, curtain: 34, screen: false },
   cinema: { label: '观影', brightness: 18, kelvin: 2600, curtain: 0, screen: true },
   reading: { label: '阅读', brightness: 100, kelvin: 4900, curtain: 56, screen: false },
+  natural: { label: '自然光', brightness: 0, kelvin: 4100, curtain: 100, screen: false },
+  eco: { label: '节能', brightness: 30, kelvin: 3800, curtain: 95, screen: false },
+  guests: { label: '会客', brightness: 100, kelvin: 3500, curtain: 70, screen: false },
   sleep: { label: '睡眠', brightness: 8, kelvin: 2400, curtain: 0, screen: false },
-} satisfies Record<HomeMode, { label: string; brightness: number; kelvin: number; curtain: number; screen: boolean }>
+} satisfies Record<string, { label: string; brightness: number; kelvin: number; curtain: number; screen: boolean }>
 
 export const smartRooms = {
   living: { label: '客厅', fixture: 'Living', position: [.12, 2.42, 2.37] },
   primary: { label: '主卧', fixture: 'Primary', position: [-4.57, 2.43, -2.32] },
   study: { label: '次卧', fixture: 'Study', position: [-.54, 2.43, -2.31] },
 } satisfies Record<SmartRoom, { label: string; fixture: string; position: [number, number, number] }>
+
+export const presets = {
+  home: { label: '回家', living: 'home', primary: 'home', study: 'home' },
+  away: { label: '离家', living: 'away', primary: 'away', study: 'away' },
+  sleep: { label: '睡眠', living: 'away', primary: 'sleep', study: 'sleep' },
+  eco: { label: '节能', living: 'eco', primary: 'eco', study: 'eco' },
+  party: { label: '聚会', living: 'guests', primary: 'eco', study: 'eco' },
+  cinema: { label: '观影', living: 'cinema', primary: 'cinema', study: 'cinema' },
+} satisfies Record<string, Record<SmartRoom, HomeMode> & { label: string }>
 
 export const incidents = {
   assistance: {
@@ -89,7 +102,11 @@ export interface State {
   weather: Weather
   rainfall: number
   irrigating: boolean
-  load: number
+  baseLoad: number
+  preset: Preset | null
+  armed: boolean
+  garageClosed: boolean
+  paused: boolean
   alert: AlertState
   incident: Incident
   smartRoom: SmartRoom
@@ -99,8 +116,9 @@ export interface State {
 
 export function initialState(mode: Mode = 'overview'): State {
   return {
-    mode, layer: 'none', cutaway: mode === 'safety', time: mode === 'smart' ? 17.7 : 12,
-    weather: 'sunny', rainfall: 14, irrigating: false, load: 3.1, alert: 'ready', incident: 'assistance',
+    mode, layer: 'none', cutaway: mode === 'safety', time: 12,
+    weather: 'sunny', rainfall: 14, irrigating: false, baseLoad: 2.9,
+    preset: 'home', armed: false, garageClosed: false, paused: false, alert: 'ready', incident: 'assistance',
     smartRoom: 'living', roomModes: { living: 'home', primary: 'home', study: 'home' }, selected: null,
   }
 }
@@ -113,8 +131,12 @@ export function sunlight(time: number) {
   return { elevation, azimuth, factor }
 }
 
+export const ratedPower = 4.8
+export const collectionArea = 82
+export const collectionEfficiency = .8
+
 export function power(time: number, sky: Weather, load: number) {
-  const solar = 4.8 * sunlight(time).factor * weather[sky].factor
+  const solar = ratedPower * sunlight(time).factor * weather[sky].factor
   return { solar, load, fromSolar: Math.min(solar, load), grid: Math.max(0, load - solar), surplus: Math.max(0, solar - load) }
 }
 
@@ -122,10 +144,66 @@ export const tankCapacity = 500
 export const irrigationRate = 12
 
 export function runoff(state: State) {
-  return state.weather === 'rain' ? state.rainfall * 82 * .8 / 60 : 0
+  return state.weather === 'rain' ? state.rainfall * collectionArea * collectionEfficiency / 60 : 0
+}
+
+// One real second stands for two simulated minutes.
+export function waterLevel(state: State, current: number, seconds: number) {
+  if (state.paused) return current
+  const released = state.irrigating && current > 0 ? irrigationRate : 0
+  return Math.max(0, Math.min(tankCapacity, current + (runoff(state) - released) * seconds * 2))
 }
 
 export function formatTime(time: number) {
   const minute = Math.round(time * 60)
   return [Math.floor(minute / 60), minute % 60].map(value => String(value).padStart(2, '0')).join(':')
+}
+
+export function activeAlert(s: State) {
+  return s.alert === 'pending' || s.alert === 'confirmed'
+}
+
+export function applyPreset(s: State, id: Preset) {
+  const { living, primary, study } = presets[id]
+  s.preset = id
+  s.roomModes = { living, primary, study }
+  s.armed = id === 'away'
+  // A preset must not silently clear an existing alarm or open a closed door.
+  if (id === 'away' || id === 'sleep') {
+    s.garageClosed = true
+    if (s.incident === 'garage' && s.alert === 'pending') s.alert = 'confirmed'
+  }
+}
+
+export function setRoomMode(s: State, room: SmartRoom, mode: HomeMode) {
+  if (s.roomModes[room] === mode) return
+  s.roomModes[room] = mode
+  s.preset = null
+  // Arm/disarm is a whole-home action, independent of local lighting.
+}
+
+export function alarmAction(s: State, action: 'trigger' | 'confirm' | 'clear') {
+  if (action === 'trigger' && !activeAlert(s)) {
+    s.alert = 'pending'
+    if (s.incident === 'garage') s.garageClosed = false
+  } else if (action === 'confirm' && s.alert === 'pending') {
+    if (s.incident === 'garage') s.garageClosed = true
+    s.alert = 'confirmed'
+  } else if (action === 'clear' && s.alert === 'confirmed') s.alert = 'cleared'
+}
+
+// Illustrative electrical loads, in kW. The slider controls only the background load.
+export function energy(s: State) {
+  let lights = 0
+  let screens = 0
+  for (const [room, mode] of Object.entries(s.roomModes)) {
+    const setting = home[mode]
+    lights += (room === 'living' ? .10 : .05) * setting.brightness / 100
+    if (setting.screen) screens += room === 'living' ? .16 : .09
+  }
+  const security = (s.armed ? .01 : 0) + (activeAlert(s) ? .03 : 0)
+  const stove = s.incident === 'smoke' && s.alert === 'pending' ? 1.5 : 0
+  const pump = s.irrigating ? .12 : 0
+  const added = lights + screens + security + stove + pump
+  return { ...power(s.time, s.weather, s.baseLoad + added), lights, screens, security, stove, pump, added }
 }

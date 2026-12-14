@@ -6,13 +6,14 @@ import { MTLLoader } from 'three/addons/loaders/MTLLoader.js'
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import house from './house.json'
+import { Resident } from './resident'
 import { CinemaScreen, Rain, Smoke, waterNormals } from './effects'
-import { devices, home, incidents, initialState, irrigationRate, layers, power, rooms, runoff, smartRooms,
+import { devices, home, incidents, initialState, waterLevel, layers, energy, activeAlert, rooms, smartRooms,
   sunlight, tankCapacity, weather, type Layer, type SmartRoom, type State } from './simulation'
 
 type Point = [number, number, number]
 type Box2 = [number, number, number, number]
-type Hook = { pick(id: string): void; fps(value: number): void }
+type Hook = { pick(id: string | null): void; fps(value: number): void }
 type Standard = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
 export const views: Record<string, { title: string; camera: Point; target: Point }> = {
@@ -23,13 +24,20 @@ export const views: Record<string, { title: string; camera: Point; target: Point
   study: { title: '次卧视点', camera: [1.36, 1.75, -2.24], target: [-1.03, 1.16, -2.19] },
   kitchen: { title: '厨房视点', camera: [3.47, 1.75, 3.35], target: [6.08, 1.17, 2.53] },
   smoke: { title: '厨房告警视点', camera: [3.46, 4.99, 5.62], target: [5.71, 1.01, 2.85] },
-  bath: { title: '卫生间视点', camera: [5.05, 6.17, -.39], target: [2.70, .66, -2.16] },
+  bath: { title: '卫生间视点', camera: [2.06, 1.32, -3.80], target: [2.22, .99, -2.07] },
   roof: { title: '光伏屋顶', camera: [11.4, 11.44, 13.0], target: [1.26, 3.32, 1.10] },
   garden: { title: '花园视点', camera: [-13.5, 7.2, 13.1], target: [-5.55, .90, 4.90] },
   pool: { title: '泳池视点', camera: [-11.05, 6.10, 11.48], target: [-5.12, .16, 7.25] },
   garage: { title: '车库视点', camera: [13.37, 4.90, 10.60], target: [8.77, 1.44, 3.64] },
   harvest: { title: '雨水回收', camera: [-13.4, 9.2, 11.9], target: [-5.65, 2.15, 3.70] },
   entry: { title: '入户视点', camera: [2.48, 1.75, 5.87], target: [2.48, 1.75, .18] },
+}
+
+// Screen-facing views share the normal room buttons, but frame the monitor during playback.
+const cinemaViews: Partial<Record<string, { camera: Point; target: Point }>> = {
+  living: { camera: [-.75, 1.49, 1.63], target: [.04, 1.30, 3.88] },
+  primary: { camera: [-3.72, 1.60, -3.44], target: [-4.80, 1.31, -.83] },
+  study: { camera: [-.34, 1.55, -3.40], target: [-1.31, 1.32, -.84] },
 }
 
 const ROOT = import.meta.env.BASE_URL + 'models/'
@@ -138,6 +146,15 @@ export class HouseScene {
   private readonly waterNormalMap = waterNormals()
   private readonly sky = new THREE.Color('#dce5dd')
   private readonly groundMaterial = new THREE.MeshStandardMaterial({ color: '#bacbbd', roughness: 1 })
+  private elapsed = 0
+  private readonly halo = new THREE.Group()
+  private readonly edgeMaterial = new THREE.LineBasicMaterial({
+    color: 0xa9ffe0, transparent: true, opacity: .95, depthWrite: false, toneMapped: false,
+  })
+  private outlined?: THREE.Object3D
+  private readonly badge = document.getElementById('device-badge')!
+  private readonly focusPoint = new THREE.Vector3()
+  private readonly bounds = new THREE.Box3()
   private storedWater = 120
   private garageClose = 0
   private readonly waterGauge = new THREE.Mesh(new THREE.BoxGeometry(.082, .66, .018),
@@ -168,7 +185,7 @@ export class HouseScene {
   private readonly keys = new Set<string>()
   private blockers: Box2[] = []
   private model?: THREE.Object3D
-  private resident?: THREE.Group
+  private resident?: Resident
   private state = initialState()
   private view = 'overview'
   private firstPerson = false
@@ -233,7 +250,7 @@ export class HouseScene {
       ...this.roomLights.map(fixture => fixture.light))
     this.heat.position.y = FLOOR + .008
     this.heat.visible = false
-    this.world.add(this.heat)
+    this.world.add(this.heat, this.halo)
 
     for (const room of rooms) {
       const [x0, z0, x1, z1] = room.bounds
@@ -311,18 +328,9 @@ export class HouseScene {
     stool.position.set(.57, .165, -1.90)
     stool.rotation.y = Math.PI / 9
     this.world.add(stool)
-    const humanBounds = new THREE.Box3().setFromObject(fbx)
-    if (humanBounds.isEmpty()) throw new Error('人物 FBX 中没有可渲染模型')
-    const size = humanBounds.getSize(new THREE.Vector3())
-    fbx.scale.setScalar(1.67 / size.y)
-    const scaleBounds = new THREE.Box3().setFromObject(fbx)
-    fbx.position.set(0, -scaleBounds.min.y, 0)
-    this.resident = new THREE.Group()
-    this.resident.position.set(2.44, .161, -2.14)
-    this.resident.rotation.y = -Math.PI / 2
-    this.resident.add(fbx)
+    this.resident = new Resident(fbx, this.deck.get('CallButton')!)
     this.world.add(this.resident)
-    for (const root of [this.model, stool, fbx]) {
+    for (const root of [this.model, stool]) {
       root.traverse(object => {
         const mesh = object as Standard
         if (!mesh.isMesh) return
@@ -364,11 +372,11 @@ export class HouseScene {
       if (target) target.visible = !state.cutaway
     }
     const event = incidents[state.incident]
-    const running = state.mode === 'safety' && ['pending', 'confirmed'].includes(state.alert)
+    const running = activeAlert(state)
     this.alarmLight.visible = running
     this.alarmLight.position.set(...event.position)
     this.poolAlarm.group.visible = running && state.incident === 'pool'
-    const result = power(state.time, state.weather, state.load)
+    const result = energy(state)
     this.pvFlow.group.visible = state.mode === 'green' && result.fromSolar > .02
     this.gridFlow.group.visible = state.mode === 'green' && result.grid > .02
     this.rainFlow.group.visible = state.mode === 'green' && rainy
@@ -377,6 +385,10 @@ export class HouseScene {
       mesh.material.emissive.copy(original.glow)
       mesh.material.emissiveIntensity = original.gain
     }
+    const device = devices.find(d => d.id === state.selected)
+    const selected = device && this.deck.get(device.node)
+    this.setOutline(selected && this.visible(selected) ? selected : undefined)
+    this.edgeMaterial.color.set(running && device?.id === event.sensor ? '#ffad7e' : '#91ffdc')
     if (state.selected) this.highlight(state.selected, '#a4edb2', .42)
     if (running) {
       this.highlight(event.sensor, '#ff3026', 1.25)
@@ -423,15 +435,86 @@ export class HouseScene {
     })
   }
 
-  go(view: string, animate = true) {
+  private setOutline(node?: THREE.Object3D) {
+    if (node === this.outlined) return
+    for (const edge of this.halo.children) (edge as THREE.LineSegments).geometry.dispose()
+    this.halo.clear()
+    this.outlined = node
+    this.badge.hidden = !node
+    this.badge.classList.toggle('callout', this.state.selected === 'call')
+    if (!node) return
+    node.traverse(child => {
+      if (!(child instanceof THREE.Mesh)) return
+      const line = new THREE.LineSegments(new THREE.EdgesGeometry(child.geometry, 30), this.edgeMaterial)
+      line.matrixAutoUpdate = false
+      line.userData.source = child
+      line.renderOrder = 12
+      this.halo.add(line)
+    })
+  }
+
+  private trackDevice() {
+    if (!this.outlined) return
+    this.outlined.updateWorldMatrix(true, true)
+    for (const edge of this.halo.children) {
+      edge.matrix.copy(edge.userData.source.matrixWorld)
+      edge.matrixWorldNeedsUpdate = true
+    }
+    this.bounds.setFromObject(this.outlined).getCenter(this.focusPoint)
+    this.focusPoint.y = this.bounds.max.y
+    // Anchor above wide sloped panels, not in the middle of their projection.
+    if (this.state.selected === 'pv') this.focusPoint.z = this.bounds.min.z
+    const p = this.focusPoint.project(this.camera)
+    const w = this.host.clientWidth, h = this.host.clientHeight
+    this.badge.hidden = p.z < -1 || p.z > 1 || Math.abs(p.x) > 1 || Math.abs(p.y) > 1
+    if (!this.badge.hidden) {
+      // Keep the callout clear of the resident's face and the hand reaching the button.
+      const anchor = (p.x + 1) * w / 2
+      const callout = this.state.selected === 'call'
+      const x = THREE.MathUtils.clamp(anchor + (callout ? 76 : 0), 95, w - 95)
+      if (callout) this.badge.style.setProperty('--pointer', THREE.MathUtils.clamp(anchor - x, -66, 66) + 'px')
+      const y = THREE.MathUtils.clamp((1 - p.y) * h / 2 - 12, 96, h - 90)
+      this.badge.style.transform = 'translate(' + x + 'px,' + y + 'px) translate(-50%,-100%)'
+    }
+  }
+
+  focusDevice() {
+    const device = devices.find(d => d.id === this.state.selected)
+    if (!device || !this.outlined) return false
+    const target = this.bounds.setFromObject(this.outlined).getCenter(new THREE.Vector3())
+    if (device.id === 'call') target.add(new THREE.Vector3(.39, .12, 0))
+    // Approach wall-mounted devices from the interior and roof panels from above.
+    const offsets: Record<string, Point> = {
+      call: [.19, .22, -1.54], alarm: [1.6, .3, .9], smoke: [-1.6, 1.25, .75],
+      pv: [3, 6, 6], tank: [-2, 1.5, 2], pool: [-1.8, 1.4, 1.5], garage: [1, .45, 2.4],
+      window: [0, .1, -3.2], curtain: [1.25, .1, -2.7], lamp: [-2, -.48, -.7],
+      meter: [-1.6, .25, -.7], inverter: [-.5, .25, 1.8],
+    }
+    this.firstPerson = false
+    this.keys.clear()
+    this.controls.enabled = false
+    this.view = 'device'
+    this.camera.zoom = 1
+    this.camera.fov = 55
+    this.camera.updateProjectionMatrix()
+    this.controls.maxPolarAngle = Math.PI * .65
+    this.tween = { start: performance.now(), from: this.camera.position.clone(), fromTarget: this.controls.target.clone(),
+      target, camera: target.clone().add(toVector(offsets[device.id] ?? [1, 1, 2])) }
+    return true
+  }
+
+  go(view: string, cinema = false) {
+    this.keys.clear()
+    this.controls.maxPolarAngle = Math.PI / 2 - .032
     if (view === 'walk') {
       this.startWalk()
       return
     }
-    const destination = views[view]
+    const destination = (cinema && cinemaViews[view]) || views[view]
     if (!destination) return
     this.view = view
-    this.camera.fov = view === 'primary' || view === 'study' ? 57 : 45
+    this.camera.zoom = this.viewZoom()
+    this.camera.fov = view === 'bath' ? 65 : view === 'primary' || view === 'study' ? 57 : 45
     this.camera.updateProjectionMatrix()
     if (this.firstPerson) {
       this.controls.target.copy(this.camera.position).add(this.direction)
@@ -440,22 +523,16 @@ export class HouseScene {
     this.controls.enabled = false
     const camera = toVector(destination.camera)
     const target = toVector(destination.target)
-    if (animate) {
-      this.tween = {
-        start: performance.now(), from: this.camera.position.clone(), camera,
-        fromTarget: this.controls.target.clone(), target,
-      }
-    } else {
-      this.camera.position.copy(camera)
-      this.controls.target.copy(target)
-      this.controls.update()
-      this.controls.enabled = true
+    this.tween = {
+      start: performance.now(), from: this.camera.position.clone(), camera,
+      fromTarget: this.controls.target.clone(), target,
     }
   }
 
   private startWalk() {
     this.firstPerson = true
     this.view = 'walk'
+    this.camera.zoom = 1
     this.camera.fov = 45
     this.camera.updateProjectionMatrix()
     this.tween = undefined
@@ -469,7 +546,7 @@ export class HouseScene {
   private bindNavigation() {
     const canvas = this.renderer.domElement
     addEventListener('keydown', event => {
-      if (!this.firstPerson || !['KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) return
+      if (event.ctrlKey || event.metaKey || event.altKey || !this.firstPerson || !['ShiftLeft', 'ShiftRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) return
       if (event.target instanceof HTMLElement && ['BUTTON', 'INPUT', 'SELECT'].includes(event.target.tagName)) return
       event.preventDefault()
       this.keys.add(event.code)
@@ -504,7 +581,7 @@ export class HouseScene {
     this.ray.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1), this.camera)
     const roots = [...this.selectable.keys()].filter(root => this.visible(root))
     const hit = this.ray.intersectObjects(roots)[0]
-    if (!hit) return
+    if (!hit) return this.hooks.pick(null)
     if (this.model) {
       const foreground = this.ray.intersectObject(this.model).find(intersection =>
         this.visible(intersection.object) && !this.transparent(intersection.object))
@@ -537,7 +614,7 @@ export class HouseScene {
     const side = Number(down('KeyD', 'ArrowRight')) - Number(down('KeyA', 'ArrowLeft'))
     this.direction.set(Math.sin(this.yaw), 0, -Math.cos(this.yaw))
     this.velocity.set(Math.cos(this.yaw), 0, Math.sin(this.yaw)).multiplyScalar(side)
-    this.velocity.addScaledVector(this.direction, forward).normalize().multiplyScalar(delta * 2.45)
+    this.velocity.addScaledVector(this.direction, forward).normalize().multiplyScalar(delta * (down('ShiftLeft', 'ShiftRight') ? 4.25 : 2.45))
     const p = this.camera.position
     if (!this.collides(p.x + this.velocity.x, p.z)) p.x += this.velocity.x
     if (!this.collides(p.x, p.z + this.velocity.z)) p.z += this.velocity.z
@@ -553,10 +630,18 @@ export class HouseScene {
       || this.blockers.some(([x0, z0, x1, z1]) => x > x0 - r && x < x1 + r && z > z0 - r && z < z1 + r)
   }
 
+  private viewZoom() {
+    // Fit the site in the exterior view, but favor the occupied floor in plan view.
+    if (this.view === 'overview') return Math.min(1, this.camera.aspect / 1.18)
+    if (this.view === 'plan') return Math.min(1.45, this.camera.aspect / .74)
+    return 1
+  }
+
   private resize() {
     const { clientWidth: width, clientHeight: height } = this.host
     if (!width || !height) return
     this.camera.aspect = width / height
+    this.camera.zoom = this.viewZoom()
     this.camera.updateProjectionMatrix()
     this.renderer.setSize(width, height)
   }
@@ -578,21 +663,25 @@ export class HouseScene {
         this.controls.update()
       }
     } else this.controls.update()
-    this.updateFixtures(delta)
-    const seconds = now / 1000
+    const step = this.state.paused ? 0 : delta
+    this.updateFixtures(step)
+    this.elapsed += step
+    const seconds = this.elapsed
     if (this.roomLights.some(room => home[this.state.roomModes[room.id]].screen)) this.cinema.render(seconds)
     this.rain.render(seconds, this.state.weather === 'rain' ? this.state.rainfall : 0)
     this.waterNormalMap.offset.set(seconds * .015 % 1, seconds * .012 % 1)
-    const { mode, alert, incident } = this.state
-    this.smoke.render(seconds, delta, mode === 'safety' && incident === 'smoke' && alert === 'pending')
-    if (this.resident) this.resident.rotation.z = this.alarmLight.visible && incident === 'assistance' ? Math.sin(now * .004) * .037 : 0
-    if (this.alarmLight.visible) this.alarmLight.intensity = 8 + 6 * (1 + Math.sin(now * .008))
-    const closing = mode === 'safety' && incident === 'garage' && (alert === 'confirmed' || alert === 'cleared')
-    this.garageClose = THREE.MathUtils.lerp(this.garageClose, closing ? 1 : 0, 1 - Math.exp(-delta * 4))
+    const { alert, incident } = this.state
+    this.smoke.render(seconds, step, incident === 'smoke' && alert === 'pending')
+    this.resident?.updatePose(incident === 'assistance' && alert === 'pending', step, seconds)
+    if (this.alarmLight.visible) this.alarmLight.intensity = (incident === 'assistance' ? .22 : 1) * (14 + 6 * Math.sin(seconds * 8))
+    const closing = this.state.garageClosed
+    this.garageClose = THREE.MathUtils.lerp(this.garageClose, closing ? 1 : 0, this.state.paused ? 1 : 1 - Math.exp(-step * 4))
     const door = this.deck.get('GarageDoor')
     if (door) door.rotation.x = -this.garageClose * Math.PI / 2
-    this.updateWater(delta)
+    this.updateWater(step)
     for (const flow of [this.pvFlow, this.gridFlow, this.rainFlow, this.irrigationFlow, this.poolAlarm]) flow.update(seconds)
+    this.camera.updateMatrixWorld()
+    this.trackDevice()
     this.renderer.render(this.world, this.camera)
     this.camera.getWorldDirection(this.look)
     this.compass.style.transform = 'rotate(' + (-Math.atan2(this.look.x, -this.look.z)) + 'rad)'
@@ -606,10 +695,9 @@ export class HouseScene {
   }
 
   private updateFixtures(delta: number) {
-    const smoothing = 1 - Math.exp(-delta * 6.5)
+    const smoothing = this.state.paused ? 1 : 1 - Math.exp(-delta * 6.5)
     for (const fixture of this.roomLights) {
-      const daylight = this.state.mode === 'comfort'
-      const settings = home[daylight && fixture.id === 'living' ? 'home' : this.state.roomModes[fixture.id]]
+      const settings = home[this.state.roomModes[fixture.id]]
       fixture.opening = THREE.MathUtils.lerp(fixture.opening, settings.curtain / 100, smoothing)
       fixture.brightness = THREE.MathUtils.lerp(fixture.brightness, settings.brightness, smoothing)
       fixture.kelvin = THREE.MathUtils.lerp(fixture.kelvin, settings.kelvin, smoothing)
@@ -618,23 +706,20 @@ export class HouseScene {
         const curtain = this.deck.get(prefix + side)
         if (curtain) curtain.scale.x = 1 - fixture.opening * .84
       }
-      const brightness = daylight ? 0 : fixture.brightness
+      const brightness = fixture.brightness
       fixture.light.intensity = brightness * (fixture.id === 'living' ? .24 : .141)
       fixture.light.color.copy(this.warmLight).lerp(this.neutralLight, THREE.MathUtils.clamp((fixture.kelvin - 2250) / 2900, 0, 1))
       if (fixture.diffuser) {
         fixture.diffuser.material.emissive.copy(fixture.light.color)
         fixture.diffuser.material.emissiveIntensity = brightness / 125
       }
-      if (fixture.screen) fixture.screen.material.emissiveIntensity = settings.screen && !daylight ? .86 : 0
+      if (fixture.screen) fixture.screen.material.emissiveIntensity = settings.screen ? .86 : 0
     }
   }
 
   private updateWater(delta: number) {
-    const collecting = this.state.mode === 'green' || this.state.mode === 'comfort' ? runoff(this.state) : 0
-    const irrigating = this.state.mode === 'green' && this.state.irrigating && this.storedWater > 0
-    const released = irrigating ? irrigationRate : 0
-    this.storedWater = THREE.MathUtils.clamp(this.storedWater + (collecting - released) * delta * 2, 0, tankCapacity)
-    this.irrigationFlow.group.visible = irrigating
+    this.storedWater = waterLevel(this.state, this.storedWater, delta)
+    this.irrigationFlow.group.visible = this.state.mode === 'green' && this.state.irrigating && this.storedWater > 0
     const fill = this.storedWater / tankCapacity
     this.waterGauge.scale.y = Math.max(.012, fill)
     this.waterGauge.position.y = .194 + .33 * fill
@@ -645,6 +730,7 @@ export class HouseScene {
     const show = !this.firstPerson && this.state.cutaway && ['plan', 'overview'].includes(this.view)
     const width = this.host.clientWidth
     const height = this.host.clientHeight
+    const occupied: [number, number, number][] = []
     for (const [id, tag] of this.tags) {
       if (!show) {
         tag.hidden = true
@@ -655,7 +741,18 @@ export class HouseScene {
       tag.hidden = z > 1 || Math.abs(x) > .94 || Math.abs(y) > .86
       const active = id === incidents[this.state.incident].room && ['pending', 'confirmed'].includes(this.state.alert)
       tag.classList.toggle('alert', active)
-      tag.style.transform = 'translate(' + (x * .5 + .5) * width + 'px,' + (.5 - y * .5) * height + 'px) translate(-50%,-50%)'
+      if (tag.hidden) continue
+      const left = (x * .5 + .5) * width
+      let top = (.5 - y * .5) * height
+      const half = tag.textContent!.length * 5.5 + 9
+      const overlaps = (row: number) => occupied.some(([px, py, r]) =>
+        Math.abs(left - px) < half + r && Math.abs(row - py) < 26)
+      if (overlaps(top)) {
+        const dy = top < height / 2 ? -27 : 27
+        top += overlaps(top + dy) ? -dy : dy
+      }
+      occupied.push([left, top, half])
+      tag.style.transform = 'translate(' + left + 'px,' + top + 'px) translate(-50%,-50%)'
     }
   }
 }
