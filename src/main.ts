@@ -1,4 +1,5 @@
 import './style.css'
+import { LayerPanel } from './layerPanel'
 import { HouseScene, views } from './scene'
 import { alerts, devices, formatTime, home, incidents, initialState, irrigationRate, layers, modes, power, rooms, runoff,
   energy, applyPreset, presets, setRoomMode, alarmAction, activeAlert, ratedPower, collectionArea, collectionEfficiency, sunlight, type Preset,
@@ -13,7 +14,7 @@ const layerMenu = element<HTMLSelectElement>('layer')
 const cutaway = element<HTMLButtonElement>('section')
 const walkButton = document.querySelector<HTMLButtonElement>('[data-view="walk"]')!
 const overlay = element('loading')
-const legend = element('legend')
+let analysis: LayerPanel
 const modeViews: Record<Mode, string> = { overview: 'overview', safety: 'bath', comfort: 'living', green: 'roof', smart: 'living' }
 const viewInstructions = {
   orbit: '拖动旋转 · 滚轮缩放 · 点击设备查看详情',
@@ -77,8 +78,7 @@ const controls = {
 
       <label for="panel-layer" class="sr-only">环境与活动图层</label>
       <select id="panel-layer">${layerOptions}</select>
-      <div id="room-values"></div>
-      <details><summary>图层计算原理</summary><p>温湿度以各房间的示例值为基准，随日照与降雨调整。PM2.5 使用固定样本。活动图按同一房间内每个停留点的秒数加权，距离越远权重越低，色标上限为 180 秒。</p></details>
+      <p>选择图层后可调整天气与设备，或查看家庭成员的停留分布。</p>
     </section>`,
   safety: () => {
     const event = incidents[state.incident]
@@ -219,26 +219,10 @@ function pressed(attribute: string, current: string) {
 }
 
 function showLayers() {
-  const definition = layers[state.layer]
   layerMenu.value = state.layer
   const mirror = element<HTMLSelectElement>('panel-layer')
   if (mirror) mirror.value = state.layer
-  legend.hidden = state.layer === 'none'
-  if (!legend.hidden) {
-    legend.innerHTML = '<b>' + definition.name + ' · 模拟</b><div class="color-ramp"></div><div class="range-labels"><span>'
-      + definition.min + ' ' + definition.unit + '</span><span>' + definition.max + ' ' + definition.unit + '</span></div>'
-  }
-  const roomValues = element('room-values')
-  if (!roomValues) return
-  if (state.layer === 'none' || state.layer === 'activity') {
-    roomValues.innerHTML = state.layer === 'activity' ? '<p>颜色表示模拟住户在各区域累计停留的时间。</p>' : ''
-    return
-  }
-  const offset = scene.environmentShift(state.layer)
-  roomValues.innerHTML = '<dl class="readings room-readings">' + rooms.map(room => {
-    const value = room.environment[definition.index] + offset
-    return '<div><dt>' + room.name + '</dt><dd>' + value.toFixed(state.layer === 'temperature' ? 1 : 0) + ' ' + definition.unit + '</dd></div>'
-  }).join('') + '</dl>'
+  analysis.update(currentView)
 }
 
 function showDevice() {
@@ -305,7 +289,8 @@ function sync() {
   walkButton.setAttribute('aria-pressed', String(currentView === 'walk'))
   viewMenu.value = currentView === 'walk' ? 'entry' : currentView
   readout('view-title', currentView === 'walk' ? '室内漫游' : currentView === 'device' ? '设备特写' : views[currentView].title)
-  element('view-hint').textContent = viewInstructions[currentView === 'walk' ? 'walk' : 'orbit']
+  element('view-hint').textContent = currentView === 'walk' ? viewInstructions.walk :
+    state.layer !== 'none' ? '点击房间突出显示 · 再次点击取消' : viewInstructions.orbit
   walkButton.textContent = currentView === 'walk' ? '退出漫游' : '室内漫游'
   readout('time-value', formatTime(state.time))
   readout('load-value', state.baseLoad.toFixed(1) + ' kW')
@@ -371,7 +356,7 @@ function changeMode(mode: Mode, reset = false) {
   if (reset) {
     const defaults = initialState()
     state.paused = false
-    if (mode === 'overview') Object.assign(state, defaults)
+    if (mode === 'overview') { Object.assign(state, defaults); analysis.reset() }
     if (mode === 'comfort' && state.roomModes.living === 'natural') setRoomMode(state, 'living', 'home')
     if (mode === 'safety') {
       state.alert = 'ready'
@@ -412,8 +397,8 @@ function setView(view: string) {
     renderPanel()
   }
   if (view !== incidents[state.incident].view || state.mode !== 'safety' || !activeAlert(state)) state.selected = null
-  if (view !== 'plan') state.layer = 'none'
-  state.cutaway = ['plan', 'bath', 'smoke'].includes(view) || state.layer !== 'none'
+  if (!['plan','section','walk','living','kitchen','primary','study','bath','entry'].includes(view)) state.layer = 'none'
+  state.cutaway = ['plan', 'section', 'bath', 'smoke'].includes(view) || state.layer !== 'none'
   const cinema = Object.hasOwn(smartRooms, view) && state.roomModes[view as SmartRoom] === 'cinema'
   scene.go(view, cinema)
   sync()
@@ -449,11 +434,17 @@ function focusSelected() {
 }
 
 function setLayer(layer: Layer) {
+  const entering = state.layer === 'none'
   state.layer = layer
   if (layer !== 'none') {
+    if (state.mode !== 'overview') {
+      state.mode = 'overview'
+      readout('reset','重置全部')
+      renderPanel()
+    }
     state.selected = null
     state.cutaway = true
-    if (currentView !== 'plan') return setView('plan')
+    if (entering) return setView('plan')
   }
   sync()
 }
@@ -507,7 +498,7 @@ function events() {
       case 'Escape':
         if (document.body.classList.contains('clean')) cleanView(false)
         else if (narrow.matches && !element('quick').inert) foldTools(true)
-        else if (currentView === 'walk') setView('overview')
+        else if (currentView === 'walk') setView(state.layer === 'none' ? 'overview':'plan')
         else pickDevice(null)
         break
       case 'KeyR': state.layer = 'none'; setView('overview'); break
@@ -531,7 +522,7 @@ function events() {
     state.selected = null
     sync()
   })
-  walkButton.addEventListener('click', () => setView(currentView === 'walk' ? 'overview' : 'walk'))
+  walkButton.addEventListener('click', () => setView(currentView === 'walk' ? (state.layer === 'none' ? 'overview' : 'plan') : 'walk'))
   viewMenu.addEventListener('change', () => setView(viewMenu.value))
   layerMenu.addEventListener('change', () => setLayer(layerMenu.value as Layer))
   element('shortcuts').addEventListener('click', event => {
@@ -598,6 +589,7 @@ async function start() {
   try {
     scene = new HouseScene(element('scene'), element('room-labels'), {
       pick: pickDevice,
+      zone: id => analysis?.focus(id),
       fps: value => {
         readout('fps', value + ' FPS')
         if (state.irrigating && scene.waterStored() <= 0) {
@@ -609,6 +601,7 @@ async function start() {
         }
       },
     })
+    analysis = new LayerPanel(scene.analysis,state,sync,setLayer,setView)
     await scene.load()
     sync()
     events()

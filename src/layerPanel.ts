@@ -1,0 +1,210 @@
+import { devices, family, layerDefaults, palettes, type Metric, type Options, type Switch } from './layerData'
+import { formatTime, layers, rooms, weather, type Layer, type State } from './simulation'
+import type { LayerScene } from './layerScene'
+
+const el = (id:string) => document.getElementById(id)!
+const toggles:Record<Metric,Switch[]> = {
+  temperature:['cooling','cooking'], humidity:['shower','vent'], particles:['cooking','hood','purifier'], activity:[],
+}
+const notes = {
+  temperature: '窗边随日照变化。试着打开客厅空调，对比窗边与沙发区的温差。',
+  humidity: '打开淋浴，观察浴室水雾。再开启排风，或切换到雨天观察窗边。',
+  particles: '粒子密度表示相对浓度。开启烹饪，再试试油烟机和客厅净化。',
+  activity: '颜色越深，停留越集中。标签显示房间累计时长，未停留的房间留空。',
+}
+const name = {temperature:'室内温度', humidity:'相对湿度', particles:'PM2.5 浓度', activity:'活动热力'}
+const icons = {
+  temperature:'<path d="M9 13V5a3 3 0 0 1 6 0v8a5 5 0 1 1-6 0Z"/><path d="M12 8v9"/><circle cx="12" cy="17" r="1"/>',
+  humidity:'<path d="M12 2C9 7 5 10 5 14a7 7 0 1 0 14 0c0-4-4-7-7-12Z"/><path d="M9 14q0 3 3 3"/>',
+  particles:'<circle cx="7" cy="8" r="3"/><circle cx="16" cy="5" r="1.5"/><circle cx="16" cy="15" r="4"/><circle cx="6" cy="18" r="1.5"/>',
+  activity:'<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+}
+const choices = (key:string, pairs:string[][]) => '<div class="segmented">'+pairs.map(([value,label]) =>
+  '<button data-'+key+'="'+value+'">'+label+'</button>').join('')+'</div>'
+const toggle = (key:string,label:string) => '<button aria-label="'+label+'" data-switch="'+key+'">'+label+'</button>'
+
+function controls(layer:Metric,o:Options) {
+  const activity = layer==='activity'
+  const env = activity ? '' : `
+    <div class="switches">${toggles[layer].map(key=>toggle(key,devices[key])).join('')}</div>
+    ${layer==='particles' ? '' : `
+      <div class="section-label"><label for="field-time">日照与天气</label><output id="field-clock"></output></div>
+      <input id="field-time" type="range" min="6" max="18" step=".1" value="12">
+      ${choices('sky',Object.entries(weather).map(([key,v])=>[key,v.label]))}`}
+    <button id="compare-field" class="wide-secondary"></button>
+    <p id="compare-note" hidden>左侧保留此刻的数值，调整参数后拖动分界线比较。对比时隐藏粒子。</p>`
+  const members = activity ? choices('member', [['all','全家'], ...Object.entries(family)]) : ''
+  return `
+    <div class="field-heading"><span><svg viewBox="0 0 24 24" aria-hidden="true">${icons[layer]}</svg></span>
+      <div><small>空间分析 · 模拟</small><h1>${name[layer]}</h1></div>
+      <button id="close-field" aria-label="关闭图层">×</button></div>
+    <section class="panel-section field-actions">
+      ${choices('metric',[['temperature','温度'],['humidity','湿度'],['particles','PM2.5'],['activity','活动']])}
+      <p>${notes[layer]}</p>
+      ${env}${members}
+    </section>
+    <section class="panel-section field-view">
+      <div class="section-label"><h2>观察视角</h2><span id="field-unit"></span></div>
+      ${choices('perspective',[['plan','正交俯视'],['section','三维剖视'],['walk','漫游']])}
+      <div class="switches">${toggle('labels','标签')}${activity?'':toggle('contours','等值线')}
+      ${layer==='particles'||layer==='humidity'?toggle('motion',layer==='particles'?'颗粒':'水雾'):''}</div>
+      <div class="opacity-row"><label for="field-opacity">透明度</label>
+        <input type="range" id="field-opacity" min="0" max="100" value="${100-o.opacity}"><output id="percent"></output></div>
+    </section>
+    <section class="panel-section">
+      <div class="section-label"><h2>${activity?'停留时长':'房间均值'}</h2><small>点选房间查看详情</small></div>
+      <div id="field-detail"></div>
+      <div id="field-rooms">${rooms.map(r=>'<button data-zone="'+r.id+'"><span>'+r.name+'</span><i></i><b></b></button>').join('')}</div>
+      <details><summary>模拟方法与数据范围</summary><p>${activity?
+        '热点按同一房间内的模拟停留秒数加权，距离越远，权重越低。局部色标上限为 180 秒。房间时长按所选成员的停留记录累加，占比按所选成员在全屋的总时长计算。':
+        '各房间用示例值和局部高斯分布估计，互相独立。标签取区域采样均值，色标两端封顶。设备开关只用于环境推演，不计入家庭用电。等值线间距 '+({temperature:'1 °C',humidity:'5 个百分点',particles:'6 µg/m³'}[layer])+'。'}</p></details>
+    </section>`
+}
+
+export class LayerPanel {
+  private root = el('analysis')
+  private legend = el('legend')
+  private divider = el('divider')
+  private o:Options
+  private active:Layer = 'none'
+  private field:LayerScene
+  private state:State
+  private refresh:()=>void
+  private history: number[][] = []
+
+  constructor(field:LayerScene,state:State,refresh:()=>void,select:(id:Layer)=>void,go:(id:string)=>void) {
+    this.field = field
+    this.o = field.options
+    this.state = state
+    this.refresh = refresh
+    const o = this.o
+    this.root.onclick = event => {
+      const button = (event.target as HTMLElement).closest('button')
+      if (!button) return
+      const d = button.dataset
+      if (d.metric) return select(d.metric as Metric)
+      if (d.perspective) return go(d.perspective)
+      if (d.zone) return this.focus(d.zone)
+      if (d.member) {
+        o.member = d.member as Options['member']
+      }
+      if (d.sky) state.weather = d.sky as State['weather']
+      if (d.switch) {
+        const key = d.switch as Switch|'motion'|'labels'|'contours'
+        o[key] = !o[key]
+      }
+      switch (button.id) {
+        case 'close-field': return select('none')
+        case 'compare-field': o.comparing = !o.comparing; o.split = 50; break
+      }
+      refresh()
+    }
+    this.root.oninput = event => {
+      const input = event.target as HTMLInputElement
+      if (input.id==='field-time') state.time = input.valueAsNumber
+      if (input.id==='field-opacity') o.opacity = 100-input.valueAsNumber
+      refresh()
+    }
+    const grip = el('split-grip')
+    const move = (value:number) => {
+      o.split = Math.min(95,Math.max(5,value))
+      this.divider.style.left = o.split+'%'
+      field.setSplit(o.split)
+    }
+    grip.onpointerdown = e => grip.setPointerCapture(e.pointerId)
+    grip.onpointermove = e => {
+      if (!grip.hasPointerCapture(e.pointerId)) return
+      const rect = this.divider.parentElement!.getBoundingClientRect()
+      move(100*(e.clientX-rect.left)/rect.width)
+    }
+    grip.onkeydown = e => {
+      if (e.key==='ArrowLeft'||e.key==='ArrowRight') {
+        e.preventDefault()
+        move(o.split+(e.key==='ArrowRight'?3:-3))
+      }
+    }
+    el('room-labels').onclick = event => {
+      const zone = (event.target as HTMLElement).closest<HTMLElement>('[data-zone]')?.dataset.zone
+      if (zone && this.active!=='none') this.focus(zone)
+    }
+  }
+
+  focus(id:string) {
+    this.o.focus = id===this.o.focus ? '' : id
+    this.refresh()
+  }
+
+  reset() {
+    Object.assign(this.o,layerDefaults())
+    this.history = []
+  }
+
+  update(view:string) {
+    const s = this.state, o = this.o, layer = s.layer
+    const changed = this.active!==layer
+    this.active = layer
+    const off = layer==='none'
+    this.root.hidden = this.legend.hidden = off
+    el('content').hidden = !off
+    this.divider.hidden = off || !o.comparing
+    this.divider.style.left = o.split+'%'
+    if (changed) el('panel').scrollTop = 0
+    if (off) { if (changed) this.root.replaceChildren(); return }
+    const activity = layer==='activity'
+    const {min,max,unit,name:label} = layers[layer]
+    if (changed) {
+      this.history = []
+      this.root.innerHTML = controls(layer,o)
+      this.root.style.setProperty('--accent',({temperature:'#b75b25',humidity:'#226ca4',particles:'#19755d',activity:'#a55913'})[layer])
+      this.legend.innerHTML = '<b>'+label+' · 模拟</b><div class="color-ramp"></div><div class="range-labels"><span>'+min+' '+unit+'</span><span>'+max+'+ '+unit+'</span></div>'
+      this.legend.querySelector<HTMLElement>('.color-ramp')!.style.background = 'linear-gradient(to right,'+palettes[layer].join(',')+')'
+    }
+    for (const [key,value] of Object.entries({metric:layer,member:o.member,sky:s.weather,perspective:view,zone:o.focus})) {
+      this.root.querySelectorAll<HTMLButtonElement>('[data-'+key+']').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset[key]===value)))
+    }
+    this.root.querySelectorAll<HTMLButtonElement>('[data-switch]').forEach(b=>{
+      b.setAttribute('aria-pressed',String(o[b.dataset.switch as keyof Options]))
+      b.disabled = b.dataset.switch==='motion' && o.comparing
+    })
+    if (!activity) {
+      el('compare-field').textContent = o.comparing?'结束对比':'保存当前状态并对比'
+      el('compare-field').setAttribute('aria-pressed',String(o.comparing))
+      el('compare-note').hidden = !o.comparing
+      if (layer!=='particles') {
+        el('field-clock').textContent = formatTime(s.time)
+        ;(el('field-time') as HTMLInputElement).valueAsNumber = s.time
+      }
+    }
+    el('field-unit').textContent = activity ? '' : unit
+    el('percent').textContent = (100-o.opacity)+'%'
+    const data = this.field.readings
+    const values = rooms.map(r=>data.get(r.id)!.value)
+    if (layer==='particles' && (!this.history.length || values.some((v,i)=>v!==this.history.at(-1)![i]))) {
+      this.history.push(values)
+      if (this.history.length>12) this.history.shift()
+    }
+    const total = values.reduce((sum, value) => sum + value, 0)
+    const top = Math.max(...values)
+    const selected = o.focus || rooms[values.indexOf(top)].id
+    const precision = layer==='temperature'?1:0
+    for (const [i,room] of rooms.entries()) {
+      const d = data.get(room.id)!
+      const row = this.root.querySelector<HTMLElement>('[data-zone="'+room.id+'"]')!
+      row.querySelector('b')!.textContent = (o.comparing ? d.previous.toFixed(precision)+' → ':'')+d.value.toFixed(precision)+' '+unit
+      if (activity) row.style.order = String(-d.value)
+      const bar = row.querySelector('i')!
+      bar.style.setProperty('--width',Math.min(100,100*Math.max(0,d.value-min)/Math.max(1,(activity?top:max)-min))+'%')
+      if (room.id!==selected) continue
+      if (activity) {
+        const share = total ? Math.round(100 * d.value / total) : 0
+        const who = o.member === 'all' ? '全家' : family[o.member]
+        el('field-detail').innerHTML = '<b>'+room.name+' · '+d.value+' 秒</b><span>占'+who+'总时长 '+share+'%</span>'
+        continue
+      }
+      const text = '均值 '+d.value.toFixed(precision)+' · 峰值 '+d.peak.toFixed(precision)+' '+unit
+      const series = this.history.length > 1 ? this.history.map((v,j)=> (3+194*j/(this.history.length-1))+','+(31-28*Math.min(1,v[i]/48))).join(' ') : ''
+      el('field-detail').innerHTML = '<b>'+room.name+'</b>　'+text+
+        (this.history.length>1?'<svg viewBox="0 0 200 34" aria-label="最近各次调整的房间均值"><polyline points="'+series+'" fill="none" stroke="currentColor" stroke-width="2"/></svg>最近 '+this.history.length+' 次模拟读数':'')
+    }
+  }
+}

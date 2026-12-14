@@ -21,9 +21,9 @@ export const modes = {
 
 export const layers = {
   none: { name: '图层：关闭', min: 0, max: 0, unit: '', index: 0 },
-  temperature: { name: '温度', min: 21, max: 29, unit: '°C', index: 0 },
-  humidity: { name: '相对湿度', min: 40, max: 80, unit: '%', index: 1 },
-  particles: { name: 'PM2.5', min: 0, max: 28, unit: 'µg/m³', index: 2 },
+  temperature: { name: '温度', min: 20, max: 32, unit: '°C', index: 0 },
+  humidity: { name: '相对湿度', min: 40, max: 90, unit: '%', index: 1 },
+  particles: { name: 'PM2.5', min: 0, max: 48, unit: 'µg/m³', index: 2 },
   activity: { name: '活动热力', min: 0, max: 180, unit: '秒', index: 0 },
 } satisfies Record<Layer, { name: string; min: number; max: number; unit: string; index: number }>
 

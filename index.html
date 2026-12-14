@@ -26,7 +26,7 @@
       </aside>
       <section class="viewport" aria-label="住宅三维场景">
         <div id="scene"></div>
-        <div id="room-labels" aria-hidden="true"></div>
+        <div id="room-labels"></div>
         <div class="view-heading">
           <button id="expand" type="button" aria-controls="quick" aria-label="展开快捷工具">☰ 工具</button><span></span><b id="view-title">别墅总览</b></div>
         <div id="device-badge" hidden><b id="badge-name"></b><small id="badge-status"></small>
@@ -48,11 +48,16 @@
           <button id="fullscreen" type="button">全屏</button>
         </div>
         <div id="view-hint" class="view-hint">拖动旋转 · 滚轮缩放 · 点击设备查看详情</div>
+        <div id="probe" hidden></div>
+        <div id="divider" hidden><span>基准</span><span>当前</span>
+          <button id="split-grip" type="button" aria-label="拖动比较分界线" title="拖动比较，也可用左右方向键">‹ ›</button>
+        </div>
         <div id="legend" class="legend" hidden></div>
       </section>
       <aside id="panel" aria-label="操作面板">
         <button id="live" type="button" title="查看用电与光伏"></button>
         <button id="warning" type="button" hidden></button>
+        <div id="analysis" hidden></div>
         <div id="content"></div>
       </aside>
     </main>

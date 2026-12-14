@@ -1,0 +1,68 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { initialState, rooms, sunlight, weather } from '../src/simulation.ts'
+import { layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
+
+function sample(id, layer, opts = {}, overrides = {}) {
+  const state = {...initialState(), ...overrides}
+  const settings = scenario(state, {...layerDefaults(),...opts},sunlight(state.time).factor * weather[state.weather].factor)
+  return roomField(rooms.find(r=>r.id===id),layer,settings).sample
+}
+
+test('南窗受光与时刻、天气联动，空调仅影响客厅', () => {
+  const noon = sample('living','temperature')
+  assert.ok(noon(-3.4,3.7)>noon(-3.4,1))
+  for (const sky of [{weather:'rain'}, {time:6}, {weather:'overcast'}]) {
+    assert.ok(noon(-3.4,3.7)>sample('living','temperature',{},sky)(-3.4,3.7))
+  }
+  assert.ok(noon(-1,1)>sample('living','temperature',{cooling:true})(-1,1))
+  assert.equal(sample('primary','temperature',{cooling:true})(-4,-2),sample('primary','temperature')(-4,-2))
+})
+
+test('淋浴、排风和窗边降雨影响湿度，结果不超过 100%', () => {
+  const at = opts => sample('bath','humidity',opts)(2.32,-3.46)
+  assert.ok(at({shower:true})>at({}))
+  assert.ok(at({shower:true,vent:true})<at({shower:true}))
+  assert.ok(sample('bath','humidity',{shower:true},{weather:'rain',rainfall:32})(2.32,-3.46)<=100)
+  assert.ok(sample('living','humidity',{},{weather:'rain'})(-3.4,3.7)>sample('living','humidity')(-3.4,3.7))
+})
+
+test('厨房烹饪与烟雾影响浓度，油烟机与客厅净化降低相应读数', () => {
+  const at = (opts, state) => sample('kitchen','particles',opts,state)(6.04,2.9)
+  assert.ok(at({cooking:true})>at({}))
+  assert.ok(at({cooking:true,hood:true})<at({cooking:true}))
+  assert.ok(at({},{incident:'smoke',alert:'pending'})>at({},{incident:'smoke',alert:'confirmed'}))
+  assert.ok(sample('living','particles',{purifier:true})(-3.7,2.3)<sample('living','particles')(-3.7,2.3))
+})
+
+test('模拟基准不会跟随当前设备和天气变化', () => {
+  const s=initialState(), options=layerDefaults()
+  const old=scenario(s,options,1)
+  s.weather='rain'
+  options.cooling=true
+  assert.equal(old.cooling,false)
+  assert.equal(old.sky,'sunny')
+  assert.equal(old.rain,0)
+})
+
+test('活动分组与停留总数一致，空房间不生成热斑', () => {
+  for (const room of rooms) {
+    const all = roomStops(room.id,'all')
+    assert.equal(all.length,Object.keys(family).reduce((n,member)=>n+roomStops(room.id,member).length,0))
+  }
+  assert.equal(roomStops('living','all').reduce((t,p)=>t+p.seconds,0),404)
+  assert.equal(sample('kitchen','activity',{member:'child'})(5,2.5),0)
+  assert.ok(sample('living','activity',{member:'adult'})(-2.5,2.6)>65)
+})
+
+test('房间累计时长按成员相加，局部热度不受时间和天气影响', () => {
+  for (const [member, expected] of Object.entries({all:872, senior:254, adult:374, child:244})) {
+    const settings = scenario(initialState(), {...layerDefaults(), member}, 1)
+    const total = rooms.reduce((sum, room) => sum + roomField(room,'activity',settings).total, 0)
+    assert.equal(total, expected)
+  }
+  const at = (opts, state) => sample('living','activity',opts,state)(-2.55,2.55)
+  assert.equal(at({}), at({}, {time:6, weather:'rain', paused:true}))
+  const combined = Object.keys(family).reduce((sum, member) => sum + at({member}), 0)
+  assert.ok(Math.abs(combined - at({})) < 1e-9)
+})

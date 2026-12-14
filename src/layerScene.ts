@@ -1,0 +1,220 @@
+import * as THREE from 'three'
+import { layers, rooms, sunlight, weather, type State } from './simulation'
+import { layerDefaults, palettes, roomField, scenario,
+  type Metric, type Scenario, type Room } from './layerData'
+
+const floorVertex = `
+  varying vec2 st;
+  varying vec4 clip;
+  void main() {
+    st = vec2(uv.x, 1.0-uv.y);
+    clip = projectionMatrix * modelViewMatrix * vec4(position,1.);
+    gl_Position = clip;
+  }`
+const floorFragment = `
+  varying vec2 st;
+  varying vec4 clip;
+  uniform sampler2D samples;
+  uniform vec3 ramp[5];
+  uniform float alpha, split, intervals, emphasis;
+  uniform bool activity;
+  void main() {
+    vec2 values = texture2D(samples,st).rg;
+    float t = clip.x/clip.w*.5+.5 < split ? values.g : values.r;
+    float f = min(t*4.,3.999);
+    int k = int(f);
+    vec3 color = mix(ramp[k],ramp[k+1],fract(f));
+    float opacity = alpha * (activity ? smoothstep(.002,.17,t) : 1.);
+    if (intervals > 0.) {
+      float u = t*intervals;
+      float line = abs(fract(u+.5)-.5);
+      float width = fwidth(u);
+      if (width > .0001 && t < .998 && t > .002)
+        color = mix(color,vec3(1.),.7*(1.-smoothstep(0.,width*1.05,line)));
+    }
+    vec2 border = min(st,1.-st)/max(fwidth(st),vec2(.0001));
+    float edge = 1.-smoothstep(0.,1.5+emphasis*1.8,min(border.x,border.y));
+    if (!activity || emphasis > 0.) {
+      color = mix(color,vec3(1.),edge*.88);
+      opacity = max(opacity,edge*alpha);
+    }
+    gl_FragColor = vec4(color,opacity);
+  }`
+
+function roomSurface(room: Room) {
+  const [x,z,r,b] = room.bounds
+  const width = Math.ceil((r-x)*25), height = Math.ceil((b-z)*25)
+  const pixels = new Uint16Array(width*height*2)
+  const samples = new THREE.DataTexture(pixels,width,height,THREE.RGFormat,THREE.HalfFloatType)
+  samples.magFilter = samples.minFilter = THREE.LinearFilter
+  const uniforms = {
+    samples: {value: samples}, alpha:{value:1}, split:{value:0}, intervals:{value:0}, emphasis:{value:0},
+    activity:{value:false}, ramp:{value: Array.from({length:5},()=> new THREE.Color())},
+  }
+  const material = new THREE.ShaderMaterial({
+    uniforms, transparent:true, depthWrite:false, toneMapped:false, vertexShader:floorVertex, fragmentShader:floorFragment,
+  })
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(r-x,b-z),material)
+  mesh.rotation.x = -Math.PI/2
+  mesh.position.set((x+r)/2,.204,(z+b)/2)
+  mesh.renderOrder = 5
+  function fill(layer:Metric, current:Scenario, previous?:Scenario) {
+    const {min,max} = layers[layer]
+    const field = roomField(room,layer,current)
+    const reference = previous && roomField(room,layer,previous)
+    const normalize = (v:number) => THREE.DataUtils.toHalfFloat(THREE.MathUtils.clamp((v-min)/(max-min),0,1))
+    let sum = 0, oldSum = 0, peak = 0
+    for (let j=0; j<height; j++) {
+      const pz = z+(j+.5)/height*(b-z)
+      for (let i=0; i<width; i++) {
+        const px = x+(i+.5)/width*(r-x)
+        const v = field.sample(px,pz)
+        const old = reference?.sample(px,pz) ?? v
+        const index = (j*width+i)*2
+        pixels[index] = normalize(v)
+        pixels[index+1] = normalize(old)
+        sum += v
+        oldSum += old
+        peak = Math.max(peak,v)
+      }
+    }
+    samples.needsUpdate = true
+    // Shader and CSS legend both interpolate display-space sRGB stops.
+    palettes[layer].forEach((c,i)=>uniforms.ramp.value[i].set(c).convertLinearToSRGB())
+    return { value: layer==='activity' ? field.total : sum/(width*height), previous:oldSum/(width*height), peak, field, reference }
+  }
+  return {room,mesh,uniforms,fill}
+}
+
+// A single point buffer draws either suspended PM or the soft shower plume.
+function airborne() {
+  const geometry = new THREE.BufferGeometry()
+  const material = new THREE.ShaderMaterial({
+    transparent:true, depthWrite:false, toneMapped:false,
+    uniforms: { clock:{value:0}, mist:{value:false}, opacity:{value:1}, scale:{value:1} },
+    vertexShader:`
+      attribute vec4 meta;
+      uniform float clock,scale;
+      uniform bool mist;
+      varying float strength,fade;
+      void main() {
+        vec3 p = position;
+        float t = fract(meta.x + clock*(mist ? .14 : .065+meta.x*.04));
+        fade = smoothstep(0.,.15,t) * (1.-smoothstep(.7,1.,t));
+        p.y += t * (mist ? 1.52 : 1.05);
+        p.xz += vec2(sin(clock*.8+meta.x*32.), cos(clock*.72+meta.x*19.)) * (mist?.085:.08);
+        if(meta.z > .5) p = mix(p, vec3(6.04,2.28,2.9), t*t);
+        if(meta.w > .5) p = mix(p, vec3(-3.7,.95,2.3), t*t);
+        vec4 view = modelViewMatrix*vec4(p,1.);
+        gl_Position = projectionMatrix*view;
+        strength = meta.y;
+        float size = mist ? 22.+meta.x*15. : 2.3+strength*2.;
+        bool ortho = projectionMatrix[3][3] > .5;
+        float zoom = ortho ? clamp(7.*projectionMatrix[1][1],.55,2.) : clamp(22./max(1.,gl_Position.w),.9,mist ? 4. : 2.);
+        gl_PointSize = size*scale*zoom;
+      }`,
+    fragmentShader:`
+      uniform bool mist;
+      uniform float opacity;
+      varying float strength,fade;
+      void main(){
+        float d = length(gl_PointCoord-.5)*2.;
+        if(d>1.) discard;
+        vec3 c = mist ? vec3(.86,.98,1.) : mix(vec3(.06,.24,.24),vec3(.38,.08,.27),strength);
+        float a = mist ? .052*pow(1.-d,1.6) : .96*(1.-smoothstep(.5,1.,d));
+        gl_FragColor=vec4(c,a*fade*opacity);
+      }`,
+  })
+  const points = new THREE.Points(geometry,material)
+  points.frustumCulled = false
+  points.renderOrder = 7
+  const xyz = new THREE.Float32BufferAttribute(new Float32Array(3*1600),3)
+  const meta = new THREE.Float32BufferAttribute(new Float32Array(4*1600),4)
+  geometry.setAttribute('position',xyz)
+  geometry.setAttribute('meta',meta)
+  function populate(layer:Metric, data:Map<string,Reading>, s:Scenario) {
+    const mist = layer === 'humidity'
+    material.uniforms.mist.value = mist
+    let count = 0, seed = 41
+    const rand = () => ((seed = (seed*16807)%2147483647)/2147483647)
+    for (const {id,bounds:[x,z,r,b]} of rooms) {
+      if (mist && id!=='bath') continue
+      const field = data.get(id)!.field
+      const n = mist ? 185 : Math.ceil((r-x)*(b-z)*16)
+      for (let i=0;i<n;i++) {
+        const px = mist ? 2.43+(rand()-.5)*.58 : x+.09+rand()*(r-x-.18)
+        const pz = mist ? -3.18+(rand()-.5)*.52 : z+.09+rand()*(b-z-.18)
+        const v = field.sample(px,pz)
+        const weight = mist ? (v-60)/40 : v/48
+        const phase = rand(), y = rand()
+        if (rand() > weight) continue
+        xyz.setXYZ(count,px,mist ? .42 : .4+y*.88,pz)
+        meta.setXYZW(count,phase,Math.min(1,weight),+(s.hood && id==='kitchen'),+(s.purifier && id==='living'))
+        count++
+      }
+    }
+    geometry.setDrawRange(0,count)
+    xyz.needsUpdate = meta.needsUpdate = true
+  }
+  return {points,material,populate}
+}
+
+type Reading = ReturnType<ReturnType<typeof roomSurface>['fill']>
+export class LayerScene {
+  readonly group = new THREE.Group()
+  readonly options = layerDefaults()
+  readonly readings = new Map<string,Reading>()
+  private readonly surfaces = rooms.map(roomSurface)
+  private readonly air = airborne()
+  private key = ''
+  private reference?: Scenario
+  private lastLayer = 'none'
+
+  constructor() {
+    this.group.visible = false
+    this.group.add(...this.surfaces.map(m=>m.mesh),this.air.points)
+  }
+
+  apply(s:State, overhead:boolean, pixelRatio:number) {
+    const o = this.options, layer = s.layer
+    if (this.lastLayer !== layer) {
+      this.lastLayer = layer
+      this.reference = undefined
+      o.comparing = false
+      o.focus = ''
+      this.key = ''
+    }
+    this.group.visible = layer !== 'none'
+    if (layer === 'none') return
+    const current = scenario(s,o,sunlight(s.time).factor * weather[s.weather].factor)
+    if (!o.comparing) this.reference = undefined
+    else this.reference ??= current
+    const key = JSON.stringify([current,this.reference])
+    const activity = layer === 'activity'
+    for (const surface of this.surfaces) {
+      const {room,mesh,uniforms} = surface
+      if (key !== this.key) this.readings.set(room.id,surface.fill(layer,current,this.reference))
+      mesh.material.depthTest = !overhead
+      uniforms.activity.value = activity
+      uniforms.emphasis.value = +(room.id === o.focus)
+      uniforms.alpha.value = o.opacity/100 * (o.focus && room.id!==o.focus ? .42 : 1)
+      uniforms.split.value = o.comparing ? o.split/100 : 0
+      uniforms.intervals.value = o.contours && !activity ? (layer==='temperature'?12:layer==='humidity'?10:8) : 0
+    }
+    const airborneLayer = layer==='particles' || layer==='humidity'
+    this.air.points.visible = airborneLayer && o.motion && !o.comparing
+    if (airborneLayer && key !== this.key) this.air.populate(layer,this.readings,current)
+    this.air.material.depthTest = !overhead
+    this.air.material.uniforms.opacity.value = o.opacity/80
+    this.air.material.uniforms.scale.value = pixelRatio
+    this.key = key
+  }
+
+  setSplit(percent:number) {
+    for (const {uniforms} of this.surfaces) uniforms.split.value = percent/100
+  }
+
+  render(seconds:number) {
+    if (this.group.visible && this.air.points.visible) this.air.material.uniforms.clock.value = seconds
+  }
+}

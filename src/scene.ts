@@ -5,20 +5,22 @@ import { FBXLoader } from 'three/addons/loaders/FBXLoader.js'
 import { MTLLoader } from 'three/addons/loaders/MTLLoader.js'
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
-import house from './house.json'
+import { LayerScene } from './layerScene'
+import { type Room } from './layerData'
 import { Resident } from './resident'
 import { CinemaScreen, Rain, Smoke, waterNormals } from './effects'
 import { devices, home, incidents, initialState, waterLevel, layers, energy, activeAlert, rooms, smartRooms,
-  sunlight, tankCapacity, weather, type Layer, type SmartRoom, type State } from './simulation'
+  sunlight, tankCapacity, weather, type SmartRoom, type State } from './simulation'
 
 type Point = [number, number, number]
 type Box2 = [number, number, number, number]
-type Hook = { pick(id: string | null): void; fps(value: number): void }
+type Hook = { zone(id:string):void; pick(id: string | null): void; fps(value: number): void }
 type Standard = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
 export const views: Record<string, { title: string; camera: Point; target: Point }> = {
   overview: { title: '别墅总览', camera: [18.4, 16.9, 25.4], target: [0, .90, 2.15] },
   plan: { title: '户型俯视', camera: [.01, 26.8, 2.1], target: [0, .10, .45] },
+  section: { title: '三维剖视', camera: [5, 16.6, 14.8], target: [0, .1, .35] },
   living: { title: '客厅视点', camera: [-4.72, 1.76, 1.35], target: [-.23, 1.15, 3.21] },
   primary: { title: '主卧视点', camera: [-2.46, 1.75, -2.27], target: [-4.83, 1.17, -2.21] },
   study: { title: '次卧视点', camera: [1.36, 1.75, -2.24], target: [-1.03, 1.16, -2.19] },
@@ -44,49 +46,6 @@ const ROOT = import.meta.env.BASE_URL + 'models/'
 const FLOOR = .193
 const up = new THREE.Vector3(0, 1, 0)
 const toVector = (p: Point) => new THREE.Vector3(...p)
-const colors = [new THREE.Color('#316bc9'), new THREE.Color('#f4d05d'), new THREE.Color('#e2523e')]
-
-function heatColor(t: number) {
-  const amount = THREE.MathUtils.clamp(t, 0, 1)
-  return amount < .5
-    ? colors[0].clone().lerp(colors[1], amount * 2)
-    : colors[1].clone().lerp(colors[2], (amount - .5) * 2)
-}
-
-function heatTexture() {
-  const canvas = document.createElement('canvas')
-  canvas.width = 260
-  canvas.height = 164
-  const context = canvas.getContext('2d')!
-  const buffer = context.createImageData(canvas.width, canvas.height)
-  const points = house.activity.flatMap(route => route.points).map(([x, z, seconds]) => ({
-    x, z, seconds, room: rooms.find(({ bounds: [x0, z0, x1, z1] }) => x >= x0 && x <= x1 && z >= z0 && z <= z1)?.id,
-  }))
-  const ramp = Array.from({ length: 181 }, (_, i) => heatColor(i / 180).getHex())
-  for (let j = 0; j < canvas.height; j++) {
-    for (let i = 0; i < canvas.width; i++) {
-      const x = -6.6 + (i + .5) / canvas.width * 13.2
-      const z = -4.12 + (j + .5) / canvas.height * 8.24
-      const room = rooms.find(({ bounds: [x0, z0, x1, z1] }) => x >= x0 && x <= x1 && z >= z0 && z <= z1)
-      if (!room) continue
-      let stay = 0
-      for (const p of points) {
-        if (p.room === room.id) stay += p.seconds * Math.exp(-((x - p.x) ** 2 + (z - p.z) ** 2) / .42)
-      }
-      const color = ramp[Math.round(Math.min(180, stay))]
-      const pixel = (j * canvas.width + i) * 4
-      buffer.data[pixel] = (color >> 16) & 255
-      buffer.data[pixel + 1] = (color >> 8) & 255
-      buffer.data[pixel + 2] = color & 255
-      buffer.data[pixel + 3] = Math.min(205, 83 + Math.round(stay * 1.1))
-    }
-  }
-  context.putImageData(buffer, 0, 0)
-  const texture = new THREE.CanvasTexture(canvas)
-  texture.colorSpace = THREE.SRGBColorSpace
-  return texture
-}
-
 function floorPlane(width: number, depth: number, material: THREE.MeshBasicMaterial) {
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(width, depth), material)
   mesh.rotation.x = -Math.PI / 2
@@ -163,8 +122,20 @@ export class HouseScene {
     [-8.53,.18,9.35],[-8.53,.18,6.06]], 0xfd562d)
   private readonly alarmLight = new THREE.PointLight(0xff4336, 11, 3.3, 2)
   private readonly roomMaps = new Map<string, THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>>()
-  private readonly heat = floorPlane(13.2, 8.24, new THREE.MeshBasicMaterial({ map: heatTexture(), transparent: true, depthWrite: false, toneMapped: false }))
+  readonly analysis = new LayerScene()
+  private readonly orthographic = new THREE.OrthographicCamera(-1,1,1,-1,.05,110)
+  private activeCamera: THREE.Camera = this.camera
   private readonly positions = new Map(rooms.map(room => [room.id, new THREE.Vector3(room.position[0], .24, room.position[1])]))
+  // Put static duration labels beside the main clusters instead of on top of them.
+  private readonly activityAnchors = new Map([
+    ['primary', new THREE.Vector3(-5.59, .24, -1.52)],
+    ['study', new THREE.Vector3(.72, .24, -2.42)],
+    ['living', new THREE.Vector3(-5.25, .24, 1.57)],
+    ['dining', new THREE.Vector3(2.68, .24, 1.32)],
+    ['kitchen', new THREE.Vector3(5.25, .24, 1.32)],
+    ['bath', new THREE.Vector3(3.56, .24, -3.19)],
+    ['hall', new THREE.Vector3(.87, .24, .03)],
+  ])
   private readonly tags = new Map<string, HTMLElement>()
   private readonly deck = new Map<string, THREE.Object3D>()
   private readonly selectable = new Map<THREE.Object3D, string>()
@@ -178,6 +149,8 @@ export class HouseScene {
   private readonly irrigationFlow = new Flow([[-7.33,.25,4.07],[-7.76,.23,4.08],[-7.77,.14,5.15],
     [-9.05,.14,5.15],[-9.08,.14,3.69],[-9.37,.16,2.70]], 0x8de9c4)
   private readonly ray = new THREE.Raycaster()
+  private readonly floor = new THREE.Plane(up,-.204)
+  private readonly probe = document.getElementById('probe')!
   private readonly compass = document.querySelector<HTMLElement>('.compass span')!
   private readonly look = new THREE.Vector3()
   private readonly direction = new THREE.Vector3()
@@ -248,9 +221,7 @@ export class HouseScene {
       this.pvFlow.group, this.gridFlow.group, this.rainFlow.group, this.irrigationFlow.group,
       this.poolAlarm.group, this.rain.drops, this.rain.ripples, this.smoke.group, this.waterGauge,
       ...this.roomLights.map(fixture => fixture.light))
-    this.heat.position.y = FLOOR + .008
-    this.heat.visible = false
-    this.world.add(this.heat, this.halo)
+    this.world.add(this.analysis.group, this.halo)
 
     for (const room of rooms) {
       const [x0, z0, x1, z1] = room.bounds
@@ -260,6 +231,7 @@ export class HouseScene {
       this.roomMaps.set(room.id, overlay)
       this.world.add(overlay)
       const tag = document.createElement('span')
+      tag.dataset.zone = room.id
       tag.textContent = room.name
       tag.className = 'room-tag'
       labels.append(tag)
@@ -396,24 +368,33 @@ export class HouseScene {
     }
     for (const room of rooms) {
       const map = this.roomMaps.get(room.id)!
-      const layer = layers[state.layer]
-      const environment = !['none', 'activity'].includes(state.layer)
-      const alert = running && room.id === event.room
-      map.visible = environment || alert
-      if (alert) map.material.color.set('#ef5049')
-      else if (environment) {
-        const metric = room.environment[layer.index] + this.environmentShift(state.layer, day.factor)
-        map.material.color.copy(heatColor((metric - layer.min) / (layer.max - layer.min)))
-      }
+      map.visible = running && room.id === event.room && state.layer === 'none'
+      map.material.color.set('#ef5049')
     }
-    this.heat.visible = state.layer === 'activity'
+    this.probe.hidden = true
+    this.analysis.apply(state,this.view === 'plan',this.renderer.getPixelRatio())
+    for (const room of rooms) this.updateTag(room)
   }
 
-  environmentShift(layer: Layer, factor = sunlight(this.state.time).factor) {
-    const rainy = this.state.weather === 'rain'
-    if (layer === 'temperature') return (factor - 1) * 1.8 - (rainy ? 1.2 : 0)
-    if (layer === 'humidity') return (1 - factor) * 3 + (rainy ? 7 : 0)
-    return 0
+  private updateTag(room:Room) {
+    const tag = this.tags.get(room.id)!
+    const {layer} = this.state
+    const o = this.analysis.options
+    tag.classList.toggle('reading',layer !== 'none')
+    tag.classList.toggle('focused',room.id===o.focus && layer!=='none')
+    if (layer==='none') {
+      tag.textContent = room.name
+      return
+    }
+    const reading = this.analysis.readings.get(room.id)!
+    const decimals = layer==='temperature'?1:0
+    const unit = { temperature:'°',humidity:'%',particles:'',activity:'秒' }[layer]
+    const format = (v:number) => v.toFixed(decimals)+unit
+    tag.innerHTML = '<span>'+room.name+'</span><strong>'+format(reading.value)+'</strong>'
+    if (o.comparing) {
+      tag.dataset.baseline = format(reading.previous)
+      tag.dataset.current = format(reading.value)
+    }
   }
 
   waterStored() {
@@ -464,7 +445,7 @@ export class HouseScene {
     this.focusPoint.y = this.bounds.max.y
     // Anchor above wide sloped panels, not in the middle of their projection.
     if (this.state.selected === 'pv') this.focusPoint.z = this.bounds.min.z
-    const p = this.focusPoint.project(this.camera)
+    const p = this.focusPoint.project(this.activeCamera)
     const w = this.host.clientWidth, h = this.host.clientHeight
     this.badge.hidden = p.z < -1 || p.z > 1 || Math.abs(p.x) > 1 || Math.abs(p.y) > 1
     if (!this.badge.hidden) {
@@ -558,8 +539,10 @@ export class HouseScene {
       this.pointer = { origin: [event.clientX, event.clientY], last: [event.clientX, event.clientY], moved: false }
       if (this.firstPerson) canvas.setPointerCapture(event.pointerId)
     })
+    canvas.addEventListener('pointerleave', () => { this.probe.hidden = true })
     canvas.addEventListener('pointermove', event => {
-      if (!this.pointer) return
+      if (!this.pointer) return this.inspectFloor(event)
+      this.probe.hidden = true
       const [x, y] = this.pointer.origin
       this.pointer.moved ||= Math.hypot(event.clientX - x, event.clientY - y) > 5
       if (!this.firstPerson || !this.pointer.moved) return
@@ -576,9 +559,37 @@ export class HouseScene {
     })
   }
 
+  private inspectFloor(event: PointerEvent) {
+    const layer = this.state.layer
+    this.probe.hidden = true
+    if (layer==='none' || this.view!=='plan' || this.tween || event.pointerType!=='mouse') return
+    const {offsetX:x,offsetY:y} = event
+    const w = this.host.clientWidth, h = this.host.clientHeight
+    this.ray.setFromCamera(new THREE.Vector2(x/w*2-1,1-y/h*2),this.activeCamera)
+    const point = this.ray.ray.intersectPlane(this.floor, this.labelClip)
+    if (!point) return
+    const room = rooms.find(({bounds:[a,b,c,d]})=>point.x>=a && point.x<=c && point.z>=b && point.z<=d)
+    if (!room) return
+    const data = this.analysis.readings.get(room.id)!
+    const reference = data.reference && x/w < this.analysis.options.split/100
+    const value = (reference ? data.reference! : data.field).sample(point.x,point.z)
+    const prefix = data.reference ? (reference ? '基准 · ':'当前 · ') : ''
+    this.probe.textContent = prefix + room.name + (layer==='activity'?' · 局部加权 ':' · ') +
+      value.toFixed(layer==='temperature'?1:0)+' '+layers[layer].unit
+    this.probe.style.left = Math.min(w-90,Math.max(90,x))+'px'
+    this.probe.style.top = (y<56?y+20:y-41)+'px'
+    this.probe.hidden = false
+  }
+
   private pick(event: PointerEvent) {
     const rect = this.renderer.domElement.getBoundingClientRect()
-    this.ray.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1), this.camera)
+    this.ray.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1), this.activeCamera)
+    if (this.state.layer !== 'none') {
+      const point = this.ray.ray.intersectPlane(this.floor,this.labelClip)
+      const room = point && rooms.find(({bounds:[a,b,c,d]})=>point.x>=a && point.x<=c && point.z>=b && point.z<=d)
+      this.hooks.zone(room?.id ?? '')
+      return
+    }
     const roots = [...this.selectable.keys()].filter(root => this.visible(root))
     const hit = this.ray.intersectObjects(roots)[0]
     if (!hit) return this.hooks.pick(null)
@@ -633,7 +644,8 @@ export class HouseScene {
   private viewZoom() {
     // Fit the site in the exterior view, but favor the occupied floor in plan view.
     if (this.view === 'overview') return Math.min(1, this.camera.aspect / 1.18)
-    if (this.view === 'plan') return Math.min(1.45, this.camera.aspect / .74)
+    if (this.view === 'plan') return Math.min(1.52, this.camera.aspect / .68)
+    if (this.view === 'section') return Math.min(1.16, this.camera.aspect / .99)
     return 1
   }
 
@@ -681,8 +693,23 @@ export class HouseScene {
     this.updateWater(step)
     for (const flow of [this.pvFlow, this.gridFlow, this.rainFlow, this.irrigationFlow, this.poolAlarm]) flow.update(seconds)
     this.camera.updateMatrixWorld()
+    this.activeCamera = this.camera
+    if (this.view === 'plan' && !this.tween && this.state.layer !== 'none') {
+      const ortho = this.orthographic
+      const h = this.camera.position.distanceTo(this.controls.target) * Math.tan(this.camera.getEffectiveFOV()*Math.PI/360)
+      ortho.right = h*this.camera.aspect
+      ortho.left = -ortho.right
+      ortho.top = h
+      ortho.bottom = -h
+      ortho.position.copy(this.camera.position)
+      ortho.quaternion.copy(this.camera.quaternion)
+      ortho.updateProjectionMatrix()
+      ortho.updateMatrixWorld()
+      this.activeCamera = ortho
+    }
+    this.analysis.render(seconds)
     this.trackDevice()
-    this.renderer.render(this.world, this.camera)
+    this.renderer.render(this.world, this.activeCamera)
     this.camera.getWorldDirection(this.look)
     this.compass.style.transform = 'rotate(' + (-Math.atan2(this.look.x, -this.look.z)) + 'rad)'
     this.positionTags()
@@ -727,29 +754,48 @@ export class HouseScene {
   }
 
   private positionTags() {
-    const show = !this.firstPerson && this.state.cutaway && ['plan', 'overview'].includes(this.view)
+    const analyzing = this.state.layer !== 'none'
+    const o = this.analysis.options
+    const show = !this.firstPerson && this.state.cutaway && (analyzing ? o.labels && !this.tween &&
+      ['plan','section'].includes(this.view) : ['plan','overview'].includes(this.view))
     const width = this.host.clientWidth
     const height = this.host.clientHeight
     const occupied: [number, number, number][] = []
     for (const [id, tag] of this.tags) {
-      if (!show) {
+      const activity = this.state.layer === 'activity'
+      const empty = activity && !this.analysis.readings.get(id)?.value && o.focus !== id
+      if (!show || (empty && !(activeAlert(this.state) && incidents[this.state.incident].room === id))) {
         tag.hidden = true
         continue
       }
-      this.labelClip.copy(this.positions.get(id)!).project(this.camera)
+      const anchor = activity ? this.activityAnchors.get(id) : undefined
+      this.labelClip.copy(anchor ?? this.positions.get(id)!).project(this.activeCamera)
       const { x, y, z } = this.labelClip
       tag.hidden = z > 1 || Math.abs(x) > .94 || Math.abs(y) > .86
       const active = id === incidents[this.state.incident].room && ['pending', 'confirmed'].includes(this.state.alert)
       tag.classList.toggle('alert', active)
       if (tag.hidden) continue
-      const left = (x * .5 + .5) * width
+      let left = (x * .5 + .5) * width
       let top = (.5 - y * .5) * height
-      const half = tag.textContent!.length * 5.5 + 9
+      if (analyzing && o.comparing) {
+        const split = width*o.split/100
+        const before = left < split
+        const value = before ? tag.dataset.baseline : tag.dataset.current
+        const gap = width < 540 ? 21 : 27
+        if (Math.abs(left-split)<gap) left = split+(before?-gap:gap)
+        const number = tag.querySelector('strong')!
+        if (number.textContent !== value) number.textContent = value!
+      }
+      const half = analyzing ? (width<540?20:26) : tag.textContent!.length * 5.5 + 9
       const overlaps = (row: number) => occupied.some(([px, py, r]) =>
-        Math.abs(left - px) < half + r && Math.abs(row - py) < 26)
+        Math.abs(left - px) < half + r && Math.abs(row - py) < (analyzing ? 42 : 26))
       if (overlaps(top)) {
-        const dy = top < height / 2 ? -27 : 27
+        const dy = (top < height / 2 ? -1 : 1)*(analyzing ? 44 : 27)
         top += overlaps(top + dy) ? -dy : dy
+      }
+      if (analyzing && (overlaps(top) || top < 29 || top > height - 75 || left < half || left > width-half)) {
+        tag.hidden = true
+        continue
       }
       occupied.push([left, top, half])
       tag.style.transform = 'translate(' + left + 'px,' + top + 'px) translate(-50%,-50%)'
