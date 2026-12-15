@@ -18,7 +18,12 @@ let analysis: LayerPanel
 const modeViews: Record<Mode, string> = { overview: 'overview', safety: 'bath', comfort: 'living', green: 'roof', smart: 'living' }
 const viewInstructions = {
   orbit: '拖动旋转 · 滚轮缩放 · 点击设备查看详情',
-  walk: 'WASD 移动 · Shift 加速 · 拖动转向 · Esc 退出',
+  ready: '点击画面锁定鼠标',
+  pending: '正在请求鼠标锁定 · Esc 暂停',
+  locked: 'WASD 移动 · Shift 加速 · 鼠标转向 · Esc 释放鼠标',
+  paused: '点击画面继续漫游',
+  fallback: 'WASD 移动 · Shift 加速 · 拖动转向 · Esc 暂停',
+  touch: '滑动转向 · 轻点选取',
 }
 const layerOptions = Object.entries(layers).map(([key, layer]) => '<option value="' + key + '">' + layer.name + '</option>').join('')
 const state = initialState()
@@ -28,7 +33,8 @@ let scene: HouseScene
 nav.innerHTML = Object.entries(modes).map(([id, mode]) =>
   '<button type="button" data-mode="' + id + '" aria-pressed="false"><span aria-hidden="true">' + mode.glyph + '</span>' + mode.name + '</button>',
 ).join('')
-viewMenu.innerHTML = '<option value="device" disabled hidden>设备特写</option>' +
+// 漫游使用独立占位项，选择入户视点时也能触发视点切换。
+viewMenu.innerHTML = '<option value="device" disabled hidden>设备特写</option><option value="walk" disabled hidden>切换视点</option>' +
   Object.entries(views).map(([id, view]) => '<option value="' + id + '">' + view.title + '</option>').join('')
 layerMenu.innerHTML = layerOptions
 
@@ -50,9 +56,9 @@ element('shortcuts').innerHTML = `
   <div class="quick-list">${Object.entries(layers).map(([id, layer]) =>
     `<button data-layer="${id}">${layer.name}</button>`).join('')}</div>
   <h2>漫游与演示</h2>
-  <button data-camera="walk">室内漫游</button>
+  <button id="quick-walk" data-camera="walk">室内漫游</button>
   <details class="keys"><summary>键盘操作</summary>
-  <p>WASD / 方向键移动<br>Shift 加速 · Esc 退出<br>R 回到总览 · F 聚焦<br>H 净屏 · 空格暂停</p></details>`
+  <p>点击画面锁定鼠标<br>移动鼠标转向<br>WASD / 方向键移动<br>按住 Shift 加速<br>Esc 暂停漫游<br>再点画面恢复控制<br>R 回到总览 · F 聚焦<br>H 净屏 · 空格暂停演示</p></details>`
 
 const controls = {
   overview: () => `
@@ -256,6 +262,13 @@ function showDevice() {
   section.innerHTML = '<h2>' + device.name + '</h2><p>' + location + ' · ' + device.kind + '</p><strong>' + (statuses[device.id] ?? '在线') + '</strong>'
 }
 
+function syncNavigation() {
+  const input = scene.navigation
+  element('view-hint').textContent = input === 'orbit' && state.layer !== 'none'
+    ? '点击房间突出显示 · 再次点击取消' : viewInstructions[input]
+  element('crosshair').hidden = input !== 'locked'
+}
+
 function sync() {
   scene.apply(state)
   panel.dataset.rain = String(state.mode === 'green' && state.weather === 'rain')
@@ -287,11 +300,11 @@ function sync() {
   pressed('home', state.roomModes[state.smartRoom])
   cutaway.setAttribute('aria-pressed', String(state.cutaway))
   walkButton.setAttribute('aria-pressed', String(currentView === 'walk'))
-  viewMenu.value = currentView === 'walk' ? 'entry' : currentView
+  viewMenu.value = currentView
   readout('view-title', currentView === 'walk' ? '室内漫游' : currentView === 'device' ? '设备特写' : views[currentView].title)
-  element('view-hint').textContent = currentView === 'walk' ? viewInstructions.walk :
-    state.layer !== 'none' ? '点击房间突出显示 · 再次点击取消' : viewInstructions.orbit
+  syncNavigation()
   walkButton.textContent = currentView === 'walk' ? '退出漫游' : '室内漫游'
+  readout('quick-walk', walkButton.textContent)
   readout('time-value', formatTime(state.time))
   readout('load-value', state.baseLoad.toFixed(1) + ' kW')
   readout('natural', state.roomModes.living === 'natural' ? '结束采光测试 · 恢复日常' : '客厅采光测试 · 关灯开帘')
@@ -391,6 +404,8 @@ function changeMode(mode: Mode, reset = false) {
 }
 
 function setView(view: string) {
+  // 工具栏、快捷工具和图层面板共用同一条进入和退出路径。
+  if (view === 'walk' && currentView === 'walk') view = state.layer === 'none' ? 'overview' : 'plan'
   currentView = view
   if (state.mode === 'smart' && Object.hasOwn(smartRooms, view) && state.smartRoom !== view) {
     state.smartRoom = view as SmartRoom
@@ -491,14 +506,16 @@ function events() {
     } catch { cleanView(true) }
   }
   document.addEventListener('fullscreenchange', () => readout('fullscreen', document.fullscreenElement ? '退出全屏' : '全屏'))
+  // 监听窗口按键事件，先处理漫游暂停，再分派其他快捷键。
   window.addEventListener('keydown', event => {
+    // 漫游的 Esc 优先于控件过滤，不阻止控件自身关闭下拉列表等默认行为。
+    if (currentView === 'walk' && event.code === 'Escape') return scene.releaseMouse()
     if (event.repeat || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
     if (event.target instanceof HTMLElement && event.target.matches('input,select,textarea,[contenteditable]')) return
     switch (event.code) {
       case 'Escape':
         if (document.body.classList.contains('clean')) cleanView(false)
         else if (narrow.matches && !element('quick').inert) foldTools(true)
-        else if (currentView === 'walk') setView(state.layer === 'none' ? 'overview':'plan')
         else pickDevice(null)
         break
       case 'KeyR': state.layer = 'none'; setView('overview'); break
@@ -522,13 +539,14 @@ function events() {
     state.selected = null
     sync()
   })
-  walkButton.addEventListener('click', () => setView(currentView === 'walk' ? (state.layer === 'none' ? 'overview' : 'plan') : 'walk'))
+  // 点击工具栏按钮时由 setView 统一判断进入或退出漫游。
+  walkButton.addEventListener('click', () => setView('walk'))
   viewMenu.addEventListener('change', () => setView(viewMenu.value))
   layerMenu.addEventListener('change', () => setLayer(layerMenu.value as Layer))
   element('shortcuts').addEventListener('click', event => {
     const button = (event.target as HTMLElement).closest('button')
     if (!button) return
-    if (button.dataset.camera) setView(button.dataset.camera === 'walk' && currentView === 'walk' ? 'overview' : button.dataset.camera)
+    if (button.dataset.camera) setView(button.dataset.camera)
     if (button.dataset.layer) setLayer(button.dataset.layer as Layer)
     if (narrow.matches) foldTools(true)
   })
@@ -589,6 +607,7 @@ async function start() {
   try {
     scene = new HouseScene(element('scene'), element('room-labels'), {
       pick: pickDevice,
+      navigationChanged: syncNavigation,
       zone: id => analysis?.focus(id),
       fps: value => {
         readout('fps', value + ' FPS')

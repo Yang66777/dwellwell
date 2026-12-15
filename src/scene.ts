@@ -14,7 +14,17 @@ import { devices, home, incidents, initialState, waterLevel, layers, energy, act
 
 type Point = [number, number, number]
 type Box2 = [number, number, number, number]
-type Hook = { zone(id:string):void; pick(id: string | null): void; fps(value: number): void }
+type WalkMode = 'ready' | 'fallback' | 'touch'
+const lockTimeout = 2000
+// Promise 已明确拒绝时，文档可能在随后的任务中重复报错，仅为这类通知保留短暂的归属窗口。
+const duplicateErrorWindow = 500
+// held 表示画布先取得锁定，granted 表示本次 Promise 先成功。两者都到齐才接管输入。
+type LockRequest = {
+  state: 'pending'; phase: 'event' | 'promise' | 'held' | 'granted'
+  timer: number; deadline: number
+}
+type WalkInput = WalkMode | { state: 'locked' } | LockRequest | { state: 'paused'; resume: WalkMode }
+type Hook = { zone(id:string):void; pick(id: string | null): void; fps(value: number): void; navigationChanged(): void }
 type Standard = THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>
 
 export const views: Record<string, { title: string; camera: Point; target: Point }> = {
@@ -161,10 +171,16 @@ export class HouseScene {
   private resident?: Resident
   private state = initialState()
   private view = 'overview'
-  private firstPerson = false
+  private walkInput: WalkInput = 'ready'
+  // 匿名错误没有请求编号，只保留取消和拒绝两类截止时间，不持有历史请求。
+  private cancelledUntil = 0
+  private duplicateUntil = 0
   private yaw = 0
   private pitch = 0
-  private pointer?: { origin: [number, number]; last: [number, number]; moved: boolean }
+  private pointer?: {
+    id: number; input: WalkInput; released: boolean; touch: boolean
+    origin: [number, number]; last: [number, number]; moved: boolean
+  }
   private tween?: { start: number; from: THREE.Vector3; camera: THREE.Vector3; fromTarget: THREE.Vector3; target: THREE.Vector3 }
   private last = performance.now()
   private fpsTime = this.last
@@ -182,6 +198,8 @@ export class HouseScene {
     this.renderer.shadowMap.enabled = true
     this.renderer.shadowMap.type = THREE.PCFShadowMap
     this.renderer.domElement.setAttribute('aria-label', '可拖动和缩放的住宅三维模型')
+    // 通过 aria-describedby 将画布关联到当前视点的操作说明。
+    this.renderer.domElement.setAttribute('aria-describedby', 'view-hint')
     this.renderer.domElement.tabIndex = 0
     host.append(this.renderer.domElement)
     this.camera.position.copy(toVector(views.overview.camera))
@@ -471,8 +489,7 @@ export class HouseScene {
       window: [0, .1, -3.2], curtain: [1.25, .1, -2.7], lamp: [-2, -.48, -.7],
       meter: [-1.6, .25, -.7], inverter: [-.5, .25, 1.8],
     }
-    this.firstPerson = false
-    this.keys.clear()
+    this.leaveWalk()
     this.controls.enabled = false
     this.view = 'device'
     this.camera.zoom = 1
@@ -485,22 +502,18 @@ export class HouseScene {
   }
 
   go(view: string, cinema = false) {
-    this.keys.clear()
     this.controls.maxPolarAngle = Math.PI / 2 - .032
     if (view === 'walk') {
-      this.startWalk()
+      if (!this.firstPerson) this.startWalk()
       return
     }
     const destination = (cinema && cinemaViews[view]) || views[view]
     if (!destination) return
+    this.leaveWalk()
     this.view = view
     this.camera.zoom = this.viewZoom()
     this.camera.fov = view === 'bath' ? 65 : view === 'primary' || view === 'study' ? 57 : 45
     this.camera.updateProjectionMatrix()
-    if (this.firstPerson) {
-      this.controls.target.copy(this.camera.position).add(this.direction)
-      this.firstPerson = false
-    }
     this.controls.enabled = false
     const camera = toVector(destination.camera)
     const target = toVector(destination.target)
@@ -510,9 +523,36 @@ export class HouseScene {
     }
   }
 
+  private get firstPerson() {
+    return this.view === 'walk'
+  }
+
+  get navigation() {
+    if (!this.firstPerson) return 'orbit'
+    return typeof this.walkInput === 'string' ? this.walkInput : this.walkInput.state
+  }
+
+  private get locked() {
+    return document.pointerLockElement === this.renderer.domElement
+  }
+
+  private get canWalk() {
+    return this.dragLook || (this.navigation === 'locked' && this.locked)
+  }
+
+  private get dragLook() {
+    return this.navigation === 'fallback' || this.navigation === 'touch'
+  }
+
+  private mouseInput() {
+    return typeof this.renderer.domElement.requestPointerLock === 'function' ? 'ready' : 'fallback'
+  }
+
   private startWalk() {
-    this.firstPerson = true
     this.view = 'walk'
+    // matchMedia 检查主指针是否为不支持悬停的粗指针，让触屏一开始就显示滑动提示。
+    this.setWalkInput(matchMedia('(pointer: coarse) and (hover: none)').matches ? 'touch' : this.mouseInput())
+    this.activeCamera = this.camera
     this.camera.zoom = 1
     this.camera.fov = 45
     this.camera.updateProjectionMatrix()
@@ -521,41 +561,210 @@ export class HouseScene {
     this.camera.position.copy(toVector(views.entry.camera))
     this.yaw = 0
     this.pitch = 0
+    this.walk(0)
+    // 聚焦画布，preventScroll 保持页面滚动位置。
     this.renderer.domElement.focus({ preventScroll: true })
+  }
+
+  private leaveWalk() {
+    if (!this.firstPerson) return
+    this.releaseMouse()
+    // 复制当前位置并加上视线向量，让视点过渡从当前朝向开始。
+    this.controls.target.copy(this.camera.position).add(this.direction)
+  }
+
+  private clearInput() {
+    this.keys.clear() // 同时清除方向键、WASD 和左右 Shift。
+    this.pointer = undefined
+  }
+
+  private setWalkInput(next: WalkInput) {
+    const previous = this.walkInput
+    if (typeof previous !== 'string' && previous.state === 'pending') {
+      // 离开等待态即撤销本次请求的计时器，旧回调通过对象身份与新请求隔离。
+      window.clearTimeout(previous.timer)
+      // 取消的请求仍可能返回结果，歧义最多持续到原申请截止。超时不留下历史记录。
+      const cancelled = next === 'touch' || (typeof next !== 'string' && next.state === 'paused')
+      if (cancelled && (previous.phase === 'event' || previous.phase === 'promise')) {
+        this.cancelledUntil = previous.deadline
+      }
+    }
+    this.clearInput()
+    this.walkInput = next
+    this.hooks.navigationChanged()
+  }
+
+  private pauseWalk() {
+    // 暂停只保留恢复方式。已锁定或正在申请时，恢复必须重新取得用户点击。
+    const input = this.walkInput
+    if (!this.firstPerson || this.navigation === 'paused') return this.clearInput()
+    const resume = input === 'touch' || input === 'fallback' ? input : 'ready'
+    this.setWalkInput({ state: 'paused', resume })
+  }
+
+  releaseMouse() {
+    this.pauseWalk()
+    if (this.locked) document.exitPointerLock() // 仅释放当前画布持有的锁定。
+  }
+
+  private requestMouse() {
+    if (this.navigation === 'pending' || this.locked) return
+    const canvas = this.renderer.domElement
+    if (typeof canvas.requestPointerLock !== 'function') return this.setWalkInput('fallback')
+    // 每次点击创建独立请求。若浏览器一直不回应，2 秒后提供拖动操作，不异步重试。
+    const request: LockRequest = {
+      state: 'pending', phase: 'event',
+      deadline: performance.now() + lockTimeout, // 用单调时钟计算本次申请的截止时间。
+      // 在指定毫秒数后只检查该请求，状态转换会撤销这个计时器。
+      timer: window.setTimeout(() => this.lockFailed(request), lockTimeout),
+    }
+    this.setWalkInput(request)
+    try {
+      const result: Promise<void> | void = canvas.requestPointerLock() // 在真实点击内申请锁定。
+      if (!result) return
+      request.phase = 'promise'
+      // then 的成功和失败回调只结算本次请求。成功还需核对浏览器实际锁定对象。
+      result.then(() => {
+        if (this.walkInput !== request) return
+        if (request.phase === 'held' && !this.locked) return this.pauseWalk()
+        request.phase = 'granted'
+        this.lockChanged()
+      }, () => {
+        if (this.walkInput !== request) return
+        // 用单调时钟标记重复通知的有效期，拒绝本身立即结算。
+        this.duplicateUntil = performance.now() + duplicateErrorWindow
+        this.lockFailed(request)
+      })
+    } catch {
+      this.lockFailed(request)
+    }
+  }
+
+  private lockFailed(request: LockRequest) {
+    if (this.walkInput !== request) return
+    // 已观察到锁定时，即使解锁通知还在排队，也不能因超时或拒绝恢复键盘移动。
+    if (request.phase === 'held' || this.locked) return this.releaseMouse()
+    this.setWalkInput('fallback')
+  }
+
+  private lockChanged() {
+    const request = this.walkInput
+    if (!this.locked) {
+      // 主动释放先切换状态，旧锁的解除通知不会暂停尚未持有锁定的新请求。
+      if (this.navigation === 'locked' ||
+        (typeof request !== 'string' && request.state === 'pending' && request.phase === 'held')) this.pauseWalk()
+      return
+    }
+    if (this.navigation === 'locked') return
+    if (!this.firstPerson || typeof request === 'string' || request.state !== 'pending') {
+      document.exitPointerLock() // 当前没有申请意图，释放迟到的锁定。
+      return
+    }
+    // 文档事件不带请求编号。支持 Promise 时等本次成功，旧接口按当前点击意图接收画布锁定。
+    if (request.phase === 'promise' || request.phase === 'held') request.phase = 'held'
+    else this.setWalkInput({ state: 'locked' }) // 每次成功生成独立对象，作为本次点击的会话标识。
+  }
+
+  private turn(dx: number, dy: number) {
+    // 相机前向为 (sin(yaw), 0, -cos(yaw))，右移增大偏航角。
+    this.yaw += dx * .004
+    // 屏幕向下为正。clamp 把调整后的俯仰角限制在 ±1.22 弧度。
+    this.pitch = THREE.MathUtils.clamp(this.pitch - dy * .004, -1.22, 1.22)
   }
 
   private bindNavigation() {
     const canvas = this.renderer.domElement
-    addEventListener('keydown', event => {
-      if (event.ctrlKey || event.metaKey || event.altKey || !this.firstPerson || !['ShiftLeft', 'ShiftRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) return
-      if (event.target instanceof HTMLElement && ['BUTTON', 'INPUT', 'SELECT'].includes(event.target.tagName)) return
-      event.preventDefault()
-      this.keys.add(event.code)
+    // 监听文档的实际锁定变更，独立于 Promise 完成顺序。
+    document.addEventListener('pointerlockchange', () => this.lockChanged())
+    // 错误事件没有请求编号。Promise 由自身回调处理，旧接口遇到归属不明的错误时继续等待。
+    document.addEventListener('pointerlockerror', () => {
+      const now = performance.now() // 用单调时钟检查旧通知是否仍可能与本次错误混淆。
+      if (now < this.cancelledUntil) return
+      if (now < this.duplicateUntil) {
+        this.duplicateUntil = 0 // 已收到拒绝后的补报，后续错误可以独立处理。
+        return
+      }
+      const request = this.walkInput
+      if (typeof request !== 'string' && request.state === 'pending' && request.phase === 'event'
+        && !this.locked) this.lockFailed(request)
     })
-    addEventListener('keyup', event => this.keys.delete(event.code))
-    addEventListener('blur', () => this.keys.clear())
+    // 切走窗口或隐藏页面时释放鼠标，回到页面后需要重新按键。
+    window.addEventListener('blur', () => this.releaseMouse())
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) this.releaseMouse()
+    })
+    // 焦点移到面板或指针被取消时，丢弃当前拖动和按键。
+    canvas.addEventListener('blur', () => this.clearInput())
+    canvas.addEventListener('pointercancel', () => this.clearInput())
+
+    // 只在画布接收移动键，保留面板控件和全局快捷键的原有行为。
+    canvas.addEventListener('keydown', event => {
+      if (!this.canWalk || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return
+      // includes 检查按下的物理键码是否属于移动或加速键。
+      if (!['ShiftLeft', 'ShiftRight', 'KeyW', 'KeyS', 'KeyA', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.code)) return
+      event.preventDefault() // 避免方向键滚动页面。
+      if (!event.repeat) this.keys.add(event.code) // 只记录新按下的键，忽略恢复焦点后的自动重复。
+    })
+    canvas.addEventListener('keyup', event => this.keys.delete(event.code)) // 移除松开的键码。
+
+    // 左键点击只能恢复与本次按下对应的操作，Esc 前按住、暂停后松开的点击无效。
+    canvas.addEventListener('click', event => {
+      if (!event.isTrusted || event.button !== 0) return
+      const pointer = this.pointer
+      this.pointer = undefined
+      const input = this.walkInput
+      // 按下、松开和点击须属于同一会话。获取锁定的手势在切换状态时已经作废。
+      if (!pointer?.released || pointer.input !== input) return
+      if (this.navigation === 'locked' && this.locked) return this.pick()
+      if (pointer.moved || (this.navigation !== 'ready' && this.navigation !== 'paused')) return
+      if (pointer.touch) return this.setWalkInput('touch')
+      if (typeof input !== 'string' && input.state === 'paused' && input.resume === 'fallback') {
+        return this.setWalkInput('fallback')
+      }
+      this.requestMouse()
+    })
+    // 锁定时接收鼠标的水平和竖直相对位移。
+    canvas.addEventListener('mousemove', event => {
+      if (this.navigation === 'locked' && this.locked) this.turn(event.movementX, event.movementY)
+    })
+    // 普通视点和拖动后备记录点击起点，触屏直接使用拖动。
     canvas.addEventListener('pointerdown', event => {
-      if (event.button !== 0) return
-      this.pointer = { origin: [event.clientX, event.clientY], last: [event.clientX, event.clientY], moved: false }
-      if (this.firstPerson) canvas.setPointerCapture(event.pointerId)
+      if (event.button !== 0 || !event.isPrimary) return
+      if (this.navigation === 'locked' && !this.locked) return
+      const touch = event.pointerType === 'touch'
+      // 暂停期间只记录指针来源，等完整点击后再切换输入方式。
+      if (this.firstPerson && this.navigation !== 'paused' && this.navigation !== 'locked'
+        && touch !== (this.walkInput === 'touch')) {
+        this.setWalkInput(touch ? 'touch' : this.mouseInput())
+      }
+      if (this.navigation === 'pending') return
+      this.pointer = { id: event.pointerId, input: this.walkInput, released: false, touch,
+        origin: [event.clientX, event.clientY], last: [event.clientX, event.clientY], moved: false }
+      if (this.dragLook) canvas.setPointerCapture(event.pointerId) // 捕获当前指针，拖出画布仍能收到松开事件。
     })
     canvas.addEventListener('pointerleave', () => { this.probe.hidden = true })
+    // 跟踪当前指针的移动，只有拖动模式可以转头。
     canvas.addEventListener('pointermove', event => {
       if (!this.pointer) return this.inspectFloor(event)
+      if (this.pointer.id !== event.pointerId) return
       this.probe.hidden = true
       const [x, y] = this.pointer.origin
       this.pointer.moved ||= Math.hypot(event.clientX - x, event.clientY - y) > 5
-      if (!this.firstPerson || !this.pointer.moved) return
-      this.yaw -= (event.clientX - this.pointer.last[0]) * .004
-      this.pitch = THREE.MathUtils.clamp(this.pitch - (event.clientY - this.pointer.last[1]) * .004, -1.22, 1.22)
+      if (!this.dragLook || !this.pointer.moved) return
+      this.turn(event.clientX - this.pointer.last[0], event.clientY - this.pointer.last[1])
       this.pointer.last = [event.clientX, event.clientY]
     })
-    canvas.addEventListener('pointercancel', () => { this.pointer = undefined })
+    // 松开当前指针时，区分普通拾取和恢复手势。
     canvas.addEventListener('pointerup', event => {
       const pointer = this.pointer
+      if (pointer?.id !== event.pointerId) return
+      // 锁定、申请及恢复均由随后到达的可信 click 消费此次完整手势。
+      if (this.firstPerson && !this.dragLook) {
+        pointer.released = event.button === 0 && (this.navigation !== 'locked' || this.locked)
+        return
+      }
       this.pointer = undefined
-      if (!pointer || pointer.moved) return
-      this.pick(event)
+      if (!pointer.moved) this.pick(event)
     })
   }
 
@@ -581,9 +790,14 @@ export class HouseScene {
     this.probe.hidden = false
   }
 
-  private pick(event: PointerEvent) {
-    const rect = this.renderer.domElement.getBoundingClientRect()
-    this.ray.setFromCamera(new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1, -(event.clientY - rect.top) / rect.height * 2 + 1), this.activeCamera)
+  private pick(event?: PointerEvent) {
+    const ndc = new THREE.Vector2() // 默认坐标 (0, 0) 对应画布中心。
+    if (event) {
+      const rect = this.renderer.domElement.getBoundingClientRect() // 读取画布在浏览器视口中的边界。
+      // set 写入归一化的水平坐标和向上为正的竖直坐标。
+      ndc.set((event.clientX - rect.left) / rect.width * 2 - 1, 1 - (event.clientY - rect.top) / rect.height * 2)
+    }
+    this.ray.setFromCamera(ndc, this.activeCamera) // 从归一化坐标和当前渲染相机生成拾取射线。
     if (this.state.layer !== 'none') {
       const point = this.ray.ray.intersectPlane(this.floor,this.labelClip)
       const room = point && rooms.find(({bounds:[a,b,c,d]})=>point.x>=a && point.x<=c && point.z>=b && point.z<=d)
@@ -661,8 +875,9 @@ export class HouseScene {
   private render(now: number) {
     const delta = THREE.MathUtils.clamp((now - this.last) / 1000, 0, .05)
     this.last = now
-    if (this.firstPerson) this.walk(delta)
-    else if (this.tween) {
+    if (this.firstPerson) {
+      if (this.canWalk) this.walk(delta)
+    } else if (this.tween) {
       const tween = this.tween
       const raw = THREE.MathUtils.clamp((now - tween.start) / 780, 0, 1)
       const fraction = raw * raw * (3 - 2 * raw)
