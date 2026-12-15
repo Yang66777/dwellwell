@@ -159,6 +159,8 @@ export class LayerPanel {
       this.legend.innerHTML = '<b>'+label+' · 模拟</b><div class="color-ramp"></div><div class="range-labels"><span>'+min+' '+unit+'</span><span>'+max+'+ '+unit+'</span></div>'
       this.legend.querySelector<HTMLElement>('.color-ramp')!.style.background = 'linear-gradient(to right,'+palettes[layer].join(',')+')'
     }
+    // 定位图层面板内的漫游按钮，使按钮文字和实际点击行为一致。
+    this.root.querySelector('[data-perspective="walk"]')!.textContent = view === 'walk' ? '退出漫游' : '漫游'
     for (const [key,value] of Object.entries({metric:layer,member:o.member,sky:s.weather,perspective:view,zone:o.focus})) {
       this.root.querySelectorAll<HTMLButtonElement>('[data-'+key+']').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset[key]===value)))
     }
