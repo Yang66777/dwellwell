@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { initialState, rooms, sunlight, weather } from '../src/simulation.ts'
-import { layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
+import { activityPlayback, activityRoute, layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
 
 function sample(id, layer, opts = {}, overrides = {}) {
   const state = {...initialState(), ...overrides}
@@ -65,4 +65,31 @@ test('房间累计时长按成员相加，局部热度不受时间和天气影�
   assert.equal(at({}), at({}, {time:6, weather:'rain', paused:true}))
   const combined = Object.keys(family).reduce((sum, member) => sum + at({member}), 0)
   assert.ok(Math.abs(combined - at({})) < 1e-9)
+})
+
+test('活动路线按成员保留停留时长，回放从首站出发并循环', () => {
+  for (const [member, expected] of Object.entries({ senior: 254, adult: 374, child: 244 })) {
+    const route = activityRoute(member)
+    assert.ok(route.length > 1)
+    assert.equal(route.reduce((sum, stop) => sum + stop.seconds, 0), expected)
+    assert.ok(route.every(stop => stop.room))
+    const playback = activityPlayback(route)
+    assert.equal(playback.totalDwell, expected)
+    assert.ok(playback.legs.some(leg => leg.kind === 'move'))
+    assert.ok(playback.loop > playback.total)
+    const start = playback.sample(0)
+    assert.equal(start.index, 0)
+    assert.equal(start.x, route[0].x)
+    assert.equal(start.z, route[0].z)
+    assert.equal(start.room, route[0].room)
+    assert.equal(start.moving, false)
+    const looped = playback.sample(playback.loop)
+    assert.ok(Math.abs(looped.x - route[0].x) < 1e-9)
+    assert.ok(Math.abs(looped.z - route[0].z) < 1e-9)
+    for (const at of [0, playback.total * .4, playback.loop * .99, playback.loop + 1.25]) {
+      const sample = playback.sample(at)
+      assert.ok(Number.isFinite(sample.x) && Number.isFinite(sample.z))
+      assert.ok(sample.progress >= 0 && sample.progress < 1)
+    }
+  }
 })
