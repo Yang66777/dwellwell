@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { initialState, rooms, sunlight, weather } from '../src/simulation.ts'
-import { activityRoutes, layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
+import { activityPlayback, activityRoute, layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
 
 function sample(id, layer, opts = {}, overrides = {}) {
   const state = {...initialState(), ...overrides}
@@ -67,16 +67,44 @@ test('房间累计时长按成员相加，局部热度不受时间和天气影�
   assert.ok(Math.abs(combined - at({})) < 1e-9)
 })
 
-test('路线回放成员与停留记录一致，轨迹点均落在房间内', () => {
-  assert.equal(layerDefaults().replay, true)
+test('各成员路线与房间停留记录一致，轨迹点均落在对应房间内', () => {
   for (const member of Object.keys(family)) {
-    const stops = activityRoutes[member]
+    const stops = activityRoute(member)
     assert.ok(stops.length >= 3)
-    for (const p of stops) {
-      const room = rooms.find(({bounds:[x0,z0,x1,z1]}) => p.x >= x0 && p.x <= x1 && p.z >= z0 && p.z <= z1)
-      assert.ok(room, `${member} 轨迹点 (${p.x},${p.z}) 落在房间外`)
+    for (const { x, z, room } of stops) {
+      const target = rooms.find(({ id }) => id === room)
+      assert.ok(target, `${member} 轨迹点 (${x},${z}) 未匹配房间`)
+      const [x0, z0, x1, z1] = target.bounds
+      assert.ok(x >= x0 && x <= x1 && z >= z0 && z <= z1, `${member} 轨迹点 (${x},${z}) 在 ${room} 外`)
     }
     const recorded = rooms.reduce((n, room) => n + roomStops(room.id, member).length, 0)
     assert.equal(stops.length, recorded)
+  }
+})
+
+test('活动路线按成员保留停留时长，回放从首站出发并循环', () => {
+  for (const [member, expected] of Object.entries({ senior: 254, adult: 374, child: 244 })) {
+    const route = activityRoute(member)
+    assert.ok(route.length > 1)
+    assert.equal(route.reduce((sum, stop) => sum + stop.seconds, 0), expected)
+    assert.ok(route.every(stop => stop.room))
+    const playback = activityPlayback(route)
+    assert.equal(playback.totalDwell, expected)
+    assert.ok(playback.legs.some(leg => leg.kind === 'move'))
+    assert.ok(playback.loop > playback.total)
+    const start = playback.sample(0)
+    assert.equal(start.index, 0)
+    assert.equal(start.x, route[0].x)
+    assert.equal(start.z, route[0].z)
+    assert.equal(start.room, route[0].room)
+    assert.equal(start.moving, false)
+    const looped = playback.sample(playback.loop)
+    assert.ok(Math.abs(looped.x - route[0].x) < 1e-9)
+    assert.ok(Math.abs(looped.z - route[0].z) < 1e-9)
+    for (const at of [0, playback.total * .4, playback.loop * .99, playback.loop + 1.25]) {
+      const sample = playback.sample(at)
+      assert.ok(Number.isFinite(sample.x) && Number.isFinite(sample.z))
+      assert.ok(sample.progress >= 0 && sample.progress < 1)
+    }
   }
 })

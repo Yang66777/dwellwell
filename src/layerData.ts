@@ -5,10 +5,65 @@ export type Metric = Exclude<Layer, 'none'>
 export type Room = typeof house.rooms[number]
 export const family = { senior: '老人', adult: '成人', child: '儿童' }
 export type Member = keyof typeof family
-export interface RouteStop { x: number; z: number; seconds: number }
-export const activityRoutes: Record<Member, RouteStop[]> = Object.fromEntries(
-  house.activity.map(({ resident, points }) => [resident, points.map(([x, z, seconds]) => ({ x, z, seconds }))]),
-) as Record<Member, RouteStop[]>
+export interface ActivityStop { x: number; z: number; seconds: number; room: string }
+export interface PlaybackSample {
+  index: number; x: number; z: number; room: string; seconds: number
+  progress: number; moving: boolean
+}
+export const activitySpeed = 16
+export const activityPause = .8
+
+export function activityRoute(member: Member): ActivityStop[] {
+  const entry = house.activity.find(({ resident }) => resident === member)
+  return entry ? entry.points.map(([x, z, seconds]) => ({
+    x, z, seconds,
+    room: house.rooms.find(({ bounds: [a, b, c, d] }) => x >= a && x <= c && z >= b && z <= d)?.id ?? '',
+  })) : []
+}
+
+// Each stop keeps its sampled dwell time at 16× speed. The short travel legs make
+// the change of room readable without inventing new household data.
+export function activityPlayback(route: ActivityStop[], speed = activitySpeed) {
+  const legs: { kind: 'dwell' | 'move'; index: number; start: number; duration: number }[] = []
+  let total = 0
+  for (const [index, stop] of route.entries()) {
+    const duration = stop.seconds / speed
+    legs.push({ kind: 'dwell', index, start: total, duration })
+    total += duration
+    if (index < route.length - 1) {
+      const next = route[index + 1]
+      const duration = Math.min(1.1, .38 + Math.hypot(next.x - stop.x, next.z - stop.z) * .18)
+      legs.push({ kind: 'move', index, start: total, duration })
+      total += duration
+    }
+  }
+  const totalDwell = route.reduce((sum, stop) => sum + stop.seconds, 0)
+  const loop = total + activityPause
+  const sample = (at: number): PlaybackSample => {
+    const routeEnd = Math.max(0, route.length - 1)
+    if (!route.length) return { index: 0, x: 0, z: 0, room: '', seconds: 0, progress: 0, moving: false }
+    const elapsed = ((at % loop) + loop) % loop
+    for (const leg of legs) {
+      if (elapsed >= leg.start + leg.duration) continue
+      const stop = route[leg.index]
+      const local = Math.max(0, (elapsed - leg.start) / leg.duration)
+      if (leg.kind === 'dwell') {
+        return { index: leg.index, x: stop.x, z: stop.z, room: stop.room, seconds: stop.seconds,
+          progress: elapsed / loop, moving: false }
+      }
+      const next = route[leg.index + 1]
+      const mix = local * local * (3 - 2 * local)
+      return { index: Math.min(routeEnd, leg.index + 1), x: stop.x + (next.x - stop.x) * mix,
+        z: stop.z + (next.z - stop.z) * mix, room: next.room, seconds: next.seconds,
+        progress: elapsed / loop, moving: true }
+    }
+    const stop = route[routeEnd]
+    return { index: routeEnd, x: stop.x, z: stop.z, room: stop.room, seconds: stop.seconds,
+      progress: elapsed / loop, moving: false }
+  }
+  return { legs, total, loop, totalDwell, sample }
+}
+
 export const palettes = {
   temperature: ['#275bc9', '#40bede', '#9bdfa8', '#ffbf52', '#df4633'],
   humidity: ['#e7f7ed', '#80e1e2', '#30aacd', '#2867cc', '#333582'],
@@ -22,7 +77,7 @@ export type Switch = keyof typeof devices
 export function layerDefaults() {
   return {
     cooling: false, cooking: false, shower: false, vent: false, hood: false, purifier: false,
-    opacity: 74, labels: true, contours: true, motion: true, replay: true,
+    opacity: 74, labels: true, contours: true, motion: true,
     member: 'all' as Member | 'all',
     split: 50, focus: '', comparing: false,
   }

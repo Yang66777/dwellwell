@@ -1,10 +1,7 @@
 import * as THREE from 'three'
 import { layers, rooms, sunlight, weather, type State } from './simulation'
-import { activityRoutes, layerDefaults, palettes, roomField, scenario,
-  type Member, type Metric, type RouteStop, type Scenario, type Room } from './layerData'
-
-const routeColors: Record<Member, string> = { senior: '#e08a3c', adult: '#3f7fc4', child: '#43a87a' }
-const REPLAY_SECONDS = 18
+import { activityPlayback, activityRoute, family, layerDefaults, palettes, roomField, scenario,
+  type Member, type Metric, type Scenario, type Room } from './layerData'
 
 const floorVertex = `
   varying vec2 st;
@@ -162,6 +159,63 @@ function airborne() {
   return {points,material,populate}
 }
 
+class ActivityRoute {
+  readonly group = new THREE.Group()
+  private readonly playback: ReturnType<typeof activityPlayback>
+  private readonly marker = new THREE.Mesh(
+    new THREE.SphereGeometry(.075, 14, 10),
+    new THREE.MeshBasicMaterial({ color: '#fff7d6', toneMapped: false }),
+  )
+  private readonly halo = new THREE.Mesh(
+    new THREE.RingGeometry(.11, .16, 28),
+    new THREE.MeshBasicMaterial({ color: '#4b2a16', transparent: true, opacity: .72, toneMapped: false }),
+  )
+  private readonly materials: THREE.Material[] = []
+
+  constructor(member: Member) {
+    const route = activityRoute(member)
+    this.playback = activityPlayback(route)
+    this.group.visible = false
+    const ink = new THREE.MeshBasicMaterial({ color: '#61351a', transparent: true, opacity: .88, depthWrite: false, toneMapped: false })
+    const stop = new THREE.MeshBasicMaterial({ color: '#ffedb2', transparent: true, opacity: .86, depthWrite: false, toneMapped: false })
+    this.materials.push(ink, stop, this.marker.material as THREE.Material, this.halo.material as THREE.Material)
+    const path = new THREE.CurvePath<THREE.Vector3>()
+    for (let i = 1; i < route.length; i++) {
+      path.add(new THREE.LineCurve3(new THREE.Vector3(route[i-1].x, .228, route[i-1].z),
+        new THREE.Vector3(route[i].x, .228, route[i].z)))
+    }
+    if (path.curves.length) {
+      const line = new THREE.Mesh(new THREE.TubeGeometry(path, 96, .022, 5, false), ink)
+      line.renderOrder = 8
+      this.group.add(line)
+    }
+    for (const point of route) {
+      const radius = .055 + Math.sqrt(point.seconds) * .012
+      const ring = new THREE.Mesh(new THREE.RingGeometry(radius * .62, radius, 24), stop)
+      ring.rotation.x = -Math.PI / 2
+      ring.position.set(point.x, .23, point.z)
+      ring.renderOrder = 9
+      this.group.add(ring)
+    }
+    this.halo.rotation.x = -Math.PI / 2
+    this.halo.position.y = .229
+    this.halo.renderOrder = 9
+    this.marker.renderOrder = 10
+    this.group.add(this.halo, this.marker)
+  }
+
+  update(seconds: number) {
+    if (!this.group.visible) return
+    const sample = this.playback.sample(seconds)
+    this.marker.position.set(sample.x, .31, sample.z)
+    this.halo.position.set(sample.x, .229, sample.z)
+  }
+
+  setDepthTest(enabled: boolean) {
+    for (const material of this.materials) material.depthTest = enabled
+  }
+}
+
 type Reading = ReturnType<ReturnType<typeof roomSurface>['fill']>
 export class LayerScene {
   readonly group = new THREE.Group()
@@ -169,46 +223,59 @@ export class LayerScene {
   readonly readings = new Map<string,Reading>()
   private readonly surfaces = rooms.map(roomSurface)
   private readonly air = airborne()
-  private readonly routeGroup = new THREE.Group()
-  private readonly routeLines = new Map<Member, THREE.Line>()
-  private readonly routeCurves = new Map<Member, THREE.CurvePath<THREE.Vector3>>()
-  private readonly avatar: THREE.Mesh
-  private routeClock = 0
-  private lastSeconds = 0
+  private readonly routes = new Map<Member, ActivityRoute>()
+  private activeRoute?: ActivityRoute
+  private activeStart = 0
+  private clock = 0
   private key = ''
   private reference?: Scenario
   private lastLayer = 'none'
 
   constructor() {
     this.group.visible = false
-    for (const [member, stops] of Object.entries(activityRoutes) as [Member, RouteStop[]][]) {
-      const points = stops.map(p => new THREE.Vector3(p.x, .22, p.z))
-      const curve = new THREE.CurvePath<THREE.Vector3>()
-      for (let i = 1; i < points.length; i++) curve.add(new THREE.LineCurve3(points[i - 1], points[i]))
-      this.routeCurves.set(member, curve)
-      const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points),
-        new THREE.LineBasicMaterial({ color: routeColors[member], transparent: true, opacity: .4, depthWrite: false, toneMapped: false }))
-      line.renderOrder = 6
-      this.routeLines.set(member, line)
-      this.routeGroup.add(line)
+    this.group.add(...this.surfaces.map(m=>m.mesh),this.air.points)
+    for (const member of Object.keys(family) as Member[]) {
+      const route = new ActivityRoute(member)
+      this.routes.set(member, route)
+      this.group.add(route.group)
     }
-    this.avatar = new THREE.Mesh(new THREE.SphereGeometry(.11, 12, 8),
-      new THREE.MeshBasicMaterial({ color: '#fff', depthTest: false, toneMapped: false }))
-    this.avatar.renderOrder = 8
-    this.avatar.visible = false
-    this.routeGroup.add(this.avatar)
-    this.group.add(...this.surfaces.map(m=>m.mesh),this.air.points,this.routeGroup)
+  }
+
+  get activityPlaying() {
+    return Boolean(this.activeRoute)
+  }
+
+  startActivityRoute(member: Member) {
+    this.stopActivityRoute()
+    const route = this.routes.get(member)
+    if (!route) return
+    this.activeRoute = route
+    this.activeStart = this.clock
+    route.group.visible = true
+    route.setDepthTest(false)
+    route.update(0)
+  }
+
+  stopActivityRoute() {
+    if (this.activeRoute) this.activeRoute.group.visible = false
+    this.activeRoute = undefined
   }
 
   apply(s:State, overhead:boolean, pixelRatio:number) {
     const o = this.options, layer = s.layer
     if (this.lastLayer !== layer) {
       this.lastLayer = layer
+      this.stopActivityRoute()
       this.reference = undefined
       o.comparing = false
       o.focus = ''
       this.key = ''
     }
+    if (layer === 'activity' && o.member !== 'all' && this.activeRoute !== this.routes.get(o.member)) {
+      this.stopActivityRoute()
+    }
+    if (layer !== 'activity' || o.member === 'all') this.stopActivityRoute()
+    this.activeRoute?.setDepthTest(!overhead)
     this.group.visible = layer !== 'none'
     if (layer === 'none') return
     const current = scenario(s,o,sunlight(s.time).factor * weather[s.weather].factor)
@@ -232,13 +299,6 @@ export class LayerScene {
     this.air.material.depthTest = !overhead
     this.air.material.uniforms.opacity.value = o.opacity/80
     this.air.material.uniforms.scale.value = pixelRatio
-    this.routeGroup.visible = activity && o.replay
-    if (this.routeGroup.visible) {
-      for (const [member, line] of this.routeLines) line.visible = o.member === 'all' || o.member === member
-      const single = o.member !== 'all'
-      this.avatar.visible = single
-      if (single) (this.avatar.material as THREE.MeshBasicMaterial).color.set(routeColors[o.member as Member])
-    }
     this.key = key
   }
 
@@ -247,15 +307,8 @@ export class LayerScene {
   }
 
   render(seconds:number) {
-    const delta = Math.min(.1, Math.max(0, seconds - this.lastSeconds))
-    this.lastSeconds = seconds
+    this.clock = seconds
     if (this.group.visible && this.air.points.visible) this.air.material.uniforms.clock.value = seconds
-    if (this.routeGroup.visible) {
-      this.routeClock = (this.routeClock + delta) % REPLAY_SECONDS
-      if (this.avatar.visible) {
-        const curve = this.routeCurves.get(this.options.member as Member)
-        if (curve) this.avatar.position.copy(curve.getPointAt(this.routeClock / REPLAY_SECONDS))
-      }
-    }
+    if (this.group.visible) this.activeRoute?.update(seconds - this.activeStart)
   }
 }

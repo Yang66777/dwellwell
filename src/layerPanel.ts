@@ -10,7 +10,7 @@ const notes = {
   temperature: '窗边随日照变化。试着打开客厅空调，对比窗边与沙发区的温差。',
   humidity: '打开淋浴，观察浴室水雾。再开启排风，或切换到雨天观察窗边。',
   particles: '粒子密度表示相对浓度。开启烹饪，再试试油烟机和客厅净化。',
-  activity: '颜色越深，停留越集中。标签显示房间累计时长，未停留的房间留空。开启路线回放可沿成员停留轨迹查看动线。',
+  activity: '颜色越深，停留越集中。标签显示房间累计时长，未停留的房间留空。',
 }
 const name = {temperature:'室内温度', humidity:'相对湿度', particles:'PM2.5 浓度', activity:'活动热力'}
 const icons = {
@@ -34,7 +34,11 @@ function controls(layer:Metric,o:Options) {
     <button id="compare-field" class="wide-secondary"></button>
     <p id="compare-note" hidden>左侧保留此刻的数值，调整参数后拖动分界线比较。对比时隐藏粒子。</p>`
   const members = activity ? choices('member', [['all','全家'], ...Object.entries(family)]) : ''
-  const replay = activity ? toggle('replay', '路线回放') : ''
+  const route = activity ? `
+    <div class="route-controls">
+      <button id="play-route" type="button" class="wide-secondary" aria-pressed="false">回放路线</button>
+      <p id="route-note">选择一位成员后可回放其活动路线。</p>
+    </div>` : ''
   return `
     <div class="field-heading"><span><svg viewBox="0 0 24 24" aria-hidden="true">${icons[layer]}</svg></span>
       <div><small>空间分析 · 模拟</small><h1>${name[layer]}</h1></div>
@@ -42,8 +46,7 @@ function controls(layer:Metric,o:Options) {
     <section class="panel-section field-actions">
       ${choices('metric',[['temperature','温度'],['humidity','湿度'],['particles','PM2.5'],['activity','活动']])}
       <p>${notes[layer]}</p>
-      ${env}${members}
-      <div class="switches">${replay}</div>
+      ${env}${members}${route}
     </section>
     <section class="panel-section field-view">
       <div class="section-label"><h2>观察视角</h2><span id="field-unit"></span></div>
@@ -89,15 +92,22 @@ export class LayerPanel {
       if (d.zone) return this.focus(d.zone)
       if (d.member) {
         o.member = d.member as Options['member']
+        this.field.stopActivityRoute()
       }
       if (d.sky) state.weather = d.sky as State['weather']
       if (d.switch) {
-        const key = d.switch as Switch|'motion'|'labels'|'contours'|'replay'
+        const key = d.switch as Switch|'motion'|'labels'|'contours'
         o[key] = !o[key]
       }
       switch (button.id) {
         case 'close-field': return select('none')
         case 'compare-field': o.comparing = !o.comparing; o.split = 50; break
+        case 'play-route':
+          if (o.member !== 'all') {
+            if (this.field.activityPlaying) this.field.stopActivityRoute()
+            else this.field.startActivityRoute(o.member)
+          }
+          break
       }
       refresh()
     }
@@ -139,11 +149,13 @@ export class LayerPanel {
   reset() {
     Object.assign(this.o,layerDefaults())
     this.history = []
+    this.field.stopActivityRoute()
   }
 
   update(view:string) {
     const s = this.state, o = this.o, layer = s.layer
     const changed = this.active!==layer
+    if (changed) this.field.stopActivityRoute()
     this.active = layer
     const off = layer==='none'
     this.root.hidden = this.legend.hidden = off
@@ -209,6 +221,16 @@ export class LayerPanel {
       const series = this.history.length > 1 ? this.history.map((v,j)=> (3+194*j/(this.history.length-1))+','+(31-28*Math.min(1,v[i]/48))).join(' ') : ''
       el('field-detail').innerHTML = '<b>'+room.name+'</b>　'+text+
         (this.history.length>1?'<svg viewBox="0 0 200 34" aria-label="最近各次调整的房间均值"><polyline points="'+series+'" fill="none" stroke="currentColor" stroke-width="2"/></svg>最近 '+this.history.length+' 次模拟读数':'')
+    }
+    if (activity) {
+      const button = el('play-route') as HTMLButtonElement
+      const playing = this.field.activityPlaying
+      button.disabled = o.member === 'all'
+      button.textContent = playing ? '停止路线回放' : '回放路线'
+      button.setAttribute('aria-pressed', String(playing))
+      el('route-note').textContent = o.member === 'all'
+        ? '选择一位成员后可回放其活动路线。'
+        : family[o.member] + '路线 · 圆环越大停留越久 · 16× 循环播放'
     }
   }
 }

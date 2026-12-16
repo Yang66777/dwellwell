@@ -45,7 +45,7 @@ const optionButtons = (kind: string, choices: [string, string][]) =>
 const weatherChoices = Object.entries(weather).map(([id, choice]): [string, string] => [id, choice.label])
 
 const quickLabels: Record<string, string> = {
-  overview: '室外总览', plan: '户型俯视', living: '客厅', primary: '主卧', study: '次卧',
+  overview: '室外总览', plan: '户型俯视', living: '客厅', window: '南窗', primary: '主卧', study: '次卧',
   bath: '卫生间', kitchen: '厨房', garage: '车库', garden: '花园', pool: '泳池', roof: '屋顶', harvest: '储水罐',
 }
 element('shortcuts').innerHTML = `
@@ -125,6 +125,16 @@ const controls = {
         <button type="button" data-camera="living">客厅窗边 <b>↗</b></button>
         <button type="button" data-camera="pool">泳池雨景 <b>↗</b></button>
       </div>
+    </section>
+    <section class="panel-section window-panel">
+      <div class="section-label"><h2>客厅南窗</h2><strong id="window-state" class="state-tag">已关闭</strong></div>
+      <p>打开窗后，空气从低处进入客厅、在室内回流后从高处排出。风线会随暂停键停止。</p>
+      <div class="airflow-legend" id="airflow-legend"><span><i></i>进风</span><span><i></i>出风</span></div>
+      <button id="window-toggle" type="button" class="wide-secondary" aria-pressed="false">打开客厅南窗</button>
+      <dl class="readings">
+        <div><dt>窗扇状态</dt><dd id="window-value"></dd></div>
+        <div><dt>通风方式</dt><dd id="ventilation-value"></dd></div>
+      </dl>
     </section>`,
   green: () => `
     <section class="panel-section generation-controls">
@@ -145,7 +155,24 @@ const controls = {
       </div>
       <details><summary>功率计算原理</summary><p id="power-math"></p></details>
       <div class="lines-legend"><span><i></i> 光伏供电</span><span><i></i> 电网补电</span><span><i></i> 余电上网</span></div>
-      <details><summary>晴天与阴天对比</summary><p id="weather-comparison"></p></details>
+      <div class="section-label compare-heading"><h2>晴天与阴天对比</h2><small>同一时刻 · 同一负载</small></div>
+      <div class="weather-compare">
+        <article class="weather-card" data-compare="sunny">
+          <div class="weather-card-head"><span>晴天</span><small>× ${weather.sunny.factor.toFixed(2)}</small></div>
+          <p class="weather-power"><b id="compare-sunny-solar">—</b><span>kW</span></p>
+          <small class="weather-card-label">光伏发电</small>
+          <div class="compare-meter" aria-hidden="true"><i id="compare-sunny-bar"></i></div>
+          <dl><div><dt>电网补电</dt><dd id="compare-sunny-grid"></dd></div><div><dt>富余</dt><dd id="compare-sunny-surplus"></dd></div></dl>
+        </article>
+        <article class="weather-card" data-compare="overcast">
+          <div class="weather-card-head"><span>阴天</span><small>× ${weather.overcast.factor.toFixed(2)}</small></div>
+          <p class="weather-power"><b id="compare-overcast-solar">—</b><span>kW</span></p>
+          <small class="weather-card-label">光伏发电</small>
+          <div class="compare-meter" aria-hidden="true"><i id="compare-overcast-bar"></i></div>
+          <dl><div><dt>电网补电</dt><dd id="compare-overcast-grid"></dd></div><div><dt>富余</dt><dd id="compare-overcast-surplus"></dd></div></dl>
+        </article>
+      </div>
+      <p id="weather-comparison"></p>
     </section>
     <section class="panel-section water-panel">
       <div class="section-label"><h2>雨水回收</h2><button type="button" data-camera="harvest">查看储水罐 ↗</button></div>
@@ -246,7 +273,7 @@ function showDevice() {
   const statuses: Record<string, string> = {
     call: incident === state.incident ? alerts[state.alert] : '正常',
     alarm: state.incident === 'assistance' && ['pending', 'confirmed'].includes(state.alert) ? '报警中' : '待机',
-    window: formatTime(state.time) + ' · ' + weather[state.weather].label,
+    window: (state.windowOpen ? '已开启' : '已关闭') + ' · ' + formatTime(state.time) + ' · ' + weather[state.weather].label,
     curtain: living.curtain + '% 开度',
     lamp: living.brightness + '% 亮度',
     pv: result.solar.toFixed(2) + ' kW',
@@ -311,6 +338,16 @@ function sync() {
   readout('weather-note', state.weather === 'rain'
     ? '窗外降雨，室内直射光减弱。切到泳池可以看水面雨纹。'
     : '对照三个时段，观察窗框阴影和地板上的受光范围。')
+  if (state.mode === 'comfort') {
+    const windowButton = element<HTMLButtonElement>('window-toggle')
+    windowButton.textContent = state.windowOpen ? '关闭客厅南窗' : '打开客厅南窗'
+    windowButton.setAttribute('aria-pressed', String(state.windowOpen))
+    readout('window-state', state.windowOpen ? '已开启' : '已关闭')
+    element('window-state').dataset.status = state.windowOpen ? 'open' : 'closed'
+    readout('window-value', state.windowOpen ? '窗扇打开' : '窗扇关闭')
+    readout('ventilation-value', state.windowOpen ? '单侧循环通风' : '未通风')
+    element('airflow-legend').hidden = !state.windowOpen
+  }
   const timeControl = element<HTMLInputElement>('time-control')
   if (timeControl) timeControl.valueAsNumber = state.time
   if (state.mode === 'green') {
@@ -318,8 +355,18 @@ function sync() {
     readout('grid-value', result.grid.toFixed(2) + ' kW')
     readout('usage-value', result.load.toFixed(2) + ' kW')
     readout('surplus-value', result.surplus.toFixed(2) + ' kW')
-    readout('weather-comparison', '同一时刻，晴天 ' + power(state.time, 'sunny', result.load).solar.toFixed(2)
-      + ' kW，阴天 ' + power(state.time, 'overcast', result.load).solar.toFixed(2) + ' kW。')
+    const sunny = power(state.time, 'sunny', result.load)
+    const overcast = power(state.time, 'overcast', result.load)
+    for (const [id, value] of [['sunny', sunny], ['overcast', overcast]] as const) {
+      readout('compare-' + id + '-solar', value.solar.toFixed(2))
+      readout('compare-' + id + '-grid', value.grid.toFixed(2) + ' kW')
+      readout('compare-' + id + '-surplus', value.surplus.toFixed(2) + ' kW')
+      const bar = document.getElementById('compare-' + id + '-bar')
+      if (bar) bar.style.width = Math.min(100, value.solar / ratedPower * 100).toFixed(1) + '%'
+      panel.querySelector<HTMLElement>('[data-compare="' + id + '"]')?.classList.toggle('is-current', state.weather === id)
+    }
+    readout('weather-comparison', '同一时刻、同一负载：晴天比阴天多发 ' + (sunny.solar - overcast.solar).toFixed(2)
+      + ' kW；阴天需补电 ' + overcast.grid.toFixed(2) + ' kW。')
     element('rain-controls').hidden = state.weather !== 'rain'
     readout('rain-value', state.rainfall + ' mm/h')
     readout('collect-value', runoff(state).toFixed(1) + ' L/min')
@@ -371,6 +418,7 @@ function changeMode(mode: Mode, reset = false) {
     state.paused = false
     if (mode === 'overview') { Object.assign(state, defaults); analysis.reset() }
     if (mode === 'comfort' && state.roomModes.living === 'natural') setRoomMode(state, 'living', 'home')
+    if (mode === 'comfort') state.windowOpen = false
     if (mode === 'safety') {
       state.alert = 'ready'
       if (state.incident === 'garage') state.garageClosed = state.armed || state.preset === 'sleep'
@@ -580,6 +628,10 @@ function events() {
     if (button.id === 'natural') {
       setRoomMode(state, 'living', state.roomModes.living === 'natural' ? 'home' : 'natural')
       return setView('living')
+    }
+    if (button.id === 'window-toggle') {
+      state.windowOpen = !state.windowOpen
+      return state.windowOpen ? setView('window') : sync()
     }
     if (button.id === 'irrigation') {
       state.irrigating = !state.irrigating
