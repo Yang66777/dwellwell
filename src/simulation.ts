@@ -14,7 +14,7 @@ export type Preset = keyof typeof presets
 export const modes = {
   overview: { name: '总览', title: '别墅总览', description: '切换到户型俯视，叠加温湿度或活动热力图，看看家人最常在哪儿停留。', glyph: '⌂', color: '#337d62' },
   safety: { name: '安全', title: '住宅安全', description: '模拟厨房烟雾，观察关灶前后烟雾和用电的变化。', glyph: '✚', color: '#c65f49' },
-  comfort: { name: '舒适', title: '采光与天气', description: '在客厅观察不同时间的窗影，以及雨天的自然光。', glyph: '☀', color: '#ab761d' },
+  comfort: { name: '舒适', title: '采光与通风', description: '在客厅观察不同时间的窗影、雨天的自然光，以及开窗后的空气流动。', glyph: '☀', color: '#ab761d' },
   green: { name: '绿色', title: '光伏与雨水', description: '保持负载不变，切换晴天和雨天，对照电网补电与屋面集水。', glyph: '↯', color: '#327d5b' },
   smart: { name: '智慧', title: '房间模式', description: '先切换全屋场景，再给主卧单独开电影，看看其他房间是否保持原样。', glyph: '◈', color: '#526bbb' },
 } satisfies Record<Mode, { name: string; title: string; description: string; glyph: string; color: string }>
@@ -112,6 +112,7 @@ export interface State {
   smartRoom: SmartRoom
   roomModes: Record<SmartRoom, HomeMode>
   selected: string | null
+  windowOpen: boolean
 }
 
 export function initialState(mode: Mode = 'overview'): State {
@@ -120,6 +121,7 @@ export function initialState(mode: Mode = 'overview'): State {
     weather: 'sunny', rainfall: 14, irrigating: false, baseLoad: 2.9,
     preset: 'home', armed: false, garageClosed: false, paused: false, alert: 'ready', incident: 'assistance',
     smartRoom: 'living', roomModes: { living: 'home', primary: 'home', study: 'home' }, selected: null,
+    windowOpen: false,
   }
 }
 

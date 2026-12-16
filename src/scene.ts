@@ -32,6 +32,7 @@ export const views: Record<string, { title: string; camera: Point; target: Point
   plan: { title: '户型俯视', camera: [.01, 26.8, 2.1], target: [0, .10, .45] },
   section: { title: '三维剖视', camera: [5, 16.6, 14.8], target: [0, .1, .35] },
   living: { title: '客厅视点', camera: [-4.72, 1.76, 1.35], target: [-.23, 1.15, 3.21] },
+  window: { title: '客厅南窗', camera: [-3.7, 1.75, .6], target: [-3.25, 1.4, 4.1] },
   primary: { title: '主卧视点', camera: [-2.46, 1.75, -2.27], target: [-4.83, 1.17, -2.21] },
   study: { title: '次卧视点', camera: [1.36, 1.75, -2.24], target: [-1.03, 1.16, -2.19] },
   kitchen: { title: '厨房视点', camera: [3.47, 1.75, 3.35], target: [6.08, 1.17, 2.53] },
@@ -66,20 +67,25 @@ class Flow {
   private readonly line: THREE.Mesh
   private readonly dots: THREE.Mesh[]
   private readonly path: THREE.CurvePath<THREE.Vector3>
+  private readonly speed: number
   readonly group = new THREE.Group()
 
-  constructor(points: Point[], color: number) {
+  constructor(points: Point[], color: number, style: { tube?: number; dot?: number; count?: number
+    opacity?: number; speed?: number; depthTest?: boolean } = {}) {
     this.path = new THREE.CurvePath()
     for (let i = 1; i < points.length; i++) {
       this.path.add(new THREE.LineCurve3(toVector(points[i - 1]), toVector(points[i])))
     }
-    const material = new THREE.MeshBasicMaterial({ color, depthTest: false, toneMapped: false, transparent: true, opacity: .70 })
-    this.line = new THREE.Mesh(new THREE.TubeGeometry(this.path, 64, .027, 5, false), material)
+    this.speed = style.speed ?? .24
+    const depthTest = style.depthTest ?? false
+    const material = new THREE.MeshBasicMaterial({ color, depthTest, toneMapped: false, transparent: true,
+      opacity: style.opacity ?? .70 })
+    this.line = new THREE.Mesh(new THREE.TubeGeometry(this.path, 64, style.tube ?? .027, 5, false), material)
     this.line.renderOrder = 20
     this.group.add(this.line)
-    const dot = new THREE.SphereGeometry(.085, 10, 7)
-    const dotMaterial = new THREE.MeshBasicMaterial({ color, depthTest: false, toneMapped: false })
-    this.dots = Array.from({ length: 11 }, () => {
+    const dot = new THREE.SphereGeometry(style.dot ?? .085, 10, 7)
+    const dotMaterial = new THREE.MeshBasicMaterial({ color, depthTest, toneMapped: false })
+    this.dots = Array.from({ length: style.count ?? 11 }, () => {
       const mesh = new THREE.Mesh(dot, dotMaterial)
       mesh.renderOrder = 21
       this.group.add(mesh)
@@ -90,7 +96,7 @@ class Flow {
 
   update(elapsed: number) {
     if (!this.group.visible) return
-    for (const [i, dot] of this.dots.entries()) dot.position.copy(this.path.getPoint((elapsed * .24 + i / this.dots.length) % 1))
+    for (const [i, dot] of this.dots.entries()) dot.position.copy(this.path.getPoint((elapsed * this.speed + i / this.dots.length) % 1))
   }
 }
 
@@ -126,6 +132,8 @@ export class HouseScene {
   private readonly bounds = new THREE.Box3()
   private storedWater = 120
   private garageClose = 0
+  private windowOpen = 0
+  private windowSash?: THREE.Group
   private readonly waterGauge = new THREE.Mesh(new THREE.BoxGeometry(.082, .66, .018),
     new THREE.MeshBasicMaterial({ color: '#59c6ea', toneMapped: false }))
   private readonly poolAlarm = new Flow([[-8.53,.18,6.06],[-2.30,.18,6.06],[-2.30,.18,9.35],
@@ -158,6 +166,12 @@ export class HouseScene {
     [-6.90,.51,4.50],[-6.90,.51,3.71],[-7.33,.73,3.71]], 0x4bc6ed)
   private readonly irrigationFlow = new Flow([[-7.33,.25,4.07],[-7.76,.23,4.08],[-7.77,.14,5.15],
     [-9.05,.14,5.15],[-9.08,.14,3.69],[-9.37,.16,2.70]], 0x8de9c4)
+  private readonly ventIn = new Flow([[-3.98,1.15,5.40],[-3.98,1.25,4.10],[-3.98,1.25,3.20],
+    [-3.35,1.35,2.50],[-2.35,1.55,1.30],[-2.35,2.15,1.30]], 0x5fc8ff,
+    { tube: .005, dot: .018, count: 24, opacity: .36, speed: .16, depthTest: true })
+  private readonly ventOut = new Flow([[-2.35,2.30,1.30],[-3.10,2.32,2.30],[-3.80,2.28,3.30],
+    [-3.98,2.25,4.10],[-3.98,2.25,5.40]], 0xffb45c,
+    { tube: .005, dot: .018, count: 20, opacity: .34, speed: .13, depthTest: true })
   private readonly ray = new THREE.Raycaster()
   private readonly floor = new THREE.Plane(up,-.204)
   private readonly probe = document.getElementById('probe')!
@@ -237,6 +251,7 @@ export class HouseScene {
     this.waterGauge.position.set(-7.33, .39, 4.045)
     this.world.add(ground, this.sun, this.sun.target, this.fill, this.alarmLight,
       this.pvFlow.group, this.gridFlow.group, this.rainFlow.group, this.irrigationFlow.group,
+      this.ventIn.group, this.ventOut.group,
       this.poolAlarm.group, this.rain.drops, this.rain.ripples, this.smoke.group, this.waterGauge,
       ...this.roomLights.map(fixture => fixture.light))
     this.world.add(this.analysis.group, this.halo)
@@ -340,7 +355,55 @@ export class HouseScene {
         mesh.receiveShadow = true
       })
     }
+    this.buildWindowSashes()
     this.apply(this.state)
+  }
+
+  private buildWindowSashes() {
+    const windowNode = this.deck.get('LivingWindow')
+    const glass = windowNode?.children.find(child => child.userData.name === 'LivingWindow glass') as Standard | undefined
+    const trim = windowNode?.children.find(child => child.userData.name === 'LivingWindow trim') as Standard | undefined
+    if (!windowNode || !glass || !trim) throw new Error('模型缺少可开启的客厅窗扇')
+    glass.geometry.computeBoundingBox()
+    const bounds = glass.geometry.boundingBox!
+    const width = bounds.max.x - bounds.min.x
+    const height = bounds.max.y - bounds.min.y
+    const centerY = (bounds.min.y + bounds.max.y) / 2
+    const depth = (bounds.min.z + bounds.max.z) / 2
+    const paneWidth = width / 4
+    const glassMaterial = (glass.material as THREE.MeshStandardMaterial).clone()
+    glassMaterial.opacity = .23
+    glassMaterial.transparent = true
+    glassMaterial.depthWrite = false
+    glassMaterial.side = THREE.DoubleSide
+    const trimMaterial = (trim.material as THREE.MeshStandardMaterial).clone()
+    const sashes = new THREE.Group()
+    sashes.name = 'LivingWindowSashes'
+    for (let i = 0; i < 4; i++) {
+      const hinge = new THREE.Group()
+      hinge.position.set(bounds.min.x + paneWidth * i, centerY, depth)
+      const pane = new THREE.Mesh(new THREE.BoxGeometry(paneWidth - .06, height - .08, .014), glassMaterial)
+      pane.position.set(paneWidth / 2, 0, 0)
+      pane.receiveShadow = true
+      // A slim sash border makes the moving leaf readable when it swings outward.
+      const top = new THREE.Mesh(new THREE.BoxGeometry(paneWidth - .025, .045, .034), trimMaterial)
+      top.position.set(paneWidth / 2, height / 2 - .035, 0)
+      const bottom = top.clone()
+      bottom.position.y = -height / 2 + .035
+      const left = new THREE.Mesh(new THREE.BoxGeometry(.04, height - .035, .034), trimMaterial)
+      left.position.set(.035, 0, 0)
+      const right = left.clone()
+      right.position.x = paneWidth - .035
+      for (const frame of [top, bottom, left, right]) {
+        frame.castShadow = true
+        frame.receiveShadow = true
+      }
+      hinge.add(pane, top, bottom, left, right)
+      sashes.add(hinge)
+      if (i === 1) this.windowSash = hinge
+    }
+    windowNode.add(sashes)
+    windowNode.remove(glass)
   }
 
   apply(state: State) {
@@ -370,6 +433,8 @@ export class HouseScene {
     this.pvFlow.group.visible = state.mode === 'green' && result.fromSolar > .02
     this.gridFlow.group.visible = state.mode === 'green' && result.grid > .02
     this.rainFlow.group.visible = state.mode === 'green' && rainy
+    this.ventIn.group.visible = state.mode === 'comfort' && state.windowOpen
+    this.ventOut.group.visible = state.mode === 'comfort' && state.windowOpen
     for (const [mesh, original] of this.materialDefaults) {
       mesh.material.color.copy(original.color)
       mesh.material.emissive.copy(original.glow)
@@ -905,8 +970,11 @@ export class HouseScene {
     this.garageClose = THREE.MathUtils.lerp(this.garageClose, closing ? 1 : 0, this.state.paused ? 1 : 1 - Math.exp(-step * 4))
     const door = this.deck.get('GarageDoor')
     if (door) door.rotation.x = -this.garageClose * Math.PI / 2
+    const opening = this.state.windowOpen
+    this.windowOpen = THREE.MathUtils.lerp(this.windowOpen, opening ? 1 : 0, this.state.paused ? 1 : 1 - Math.exp(-step * 7))
+    if (this.windowSash) this.windowSash.rotation.y = -this.windowOpen * 1.28
     this.updateWater(step)
-    for (const flow of [this.pvFlow, this.gridFlow, this.rainFlow, this.irrigationFlow, this.poolAlarm]) flow.update(seconds)
+    for (const flow of [this.pvFlow, this.gridFlow, this.rainFlow, this.irrigationFlow, this.ventIn, this.ventOut, this.poolAlarm]) flow.update(seconds)
     this.camera.updateMatrixWorld()
     this.activeCamera = this.camera
     if (this.view === 'plan' && !this.tween && this.state.layer !== 'none') {

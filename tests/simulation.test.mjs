@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   activeAlert, alarmAction, applyPreset, energy, home, incidents, initialState, presets,
-  runoff, setRoomMode, sunlight, weather, waterLevel,
+  power, runoff, setRoomMode, sunlight, weather, waterLevel,
 } from '../src/simulation.ts'
 
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, a + ' ≠ ' + b)
@@ -115,4 +115,20 @@ test('检查所有天气、每六分钟的发电与用电平衡', () => {
       assert.equal(result.grid * result.surplus, 0)
     }
   }
+})
+
+test('同一时刻晴阴对比：晴天多发，阴天补电更多', () => {
+  const s = initialState()
+  const load = energy(s).load
+  const sunny = power(s.time, 'sunny', load)
+  const overcast = power(s.time, 'overcast', load)
+  near(sunny.solar, 4.8)
+  near(overcast.solar, 1.296)
+  near(sunny.grid, 0)
+  near(overcast.grid, load - 1.296)
+  near(sunny.surplus, 4.8 - load)
+  near(overcast.surplus, 0)
+  assert.ok(sunny.solar - overcast.solar > 3.4)
+  assert.ok(overcast.grid > sunny.grid)
+  assert.equal(initialState().windowOpen, false)
 })
