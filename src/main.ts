@@ -144,7 +144,7 @@ const controls = {
         <div><small>富余功率</small><b id="surplus-value"></b></div>
       </div>
       <details><summary>功率计算原理</summary><p id="power-math"></p></details>
-      <div class="lines-legend"><span><i></i> 光伏供电</span><span><i></i> 电网补电</span></div>
+      <div class="lines-legend"><span><i></i> 光伏供电</span><span><i></i> 电网补电</span><span><i></i> 余电上网</span></div>
       <details><summary>晴天与阴天对比</summary><p id="weather-comparison"></p></details>
     </section>
     <section class="panel-section water-panel">

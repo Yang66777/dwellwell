@@ -10,7 +10,7 @@ const notes = {
   temperature: '窗边随日照变化。试着打开客厅空调，对比窗边与沙发区的温差。',
   humidity: '打开淋浴，观察浴室水雾。再开启排风，或切换到雨天观察窗边。',
   particles: '粒子密度表示相对浓度。开启烹饪，再试试油烟机和客厅净化。',
-  activity: '颜色越深，停留越集中。标签显示房间累计时长，未停留的房间留空。',
+  activity: '颜色越深，停留越集中。标签显示房间累计时长，未停留的房间留空。开启路线回放可沿成员停留轨迹查看动线。',
 }
 const name = {temperature:'室内温度', humidity:'相对湿度', particles:'PM2.5 浓度', activity:'活动热力'}
 const icons = {
@@ -34,6 +34,7 @@ function controls(layer:Metric,o:Options) {
     <button id="compare-field" class="wide-secondary"></button>
     <p id="compare-note" hidden>左侧保留此刻的数值，调整参数后拖动分界线比较。对比时隐藏粒子。</p>`
   const members = activity ? choices('member', [['all','全家'], ...Object.entries(family)]) : ''
+  const replay = activity ? toggle('replay', '路线回放') : ''
   return `
     <div class="field-heading"><span><svg viewBox="0 0 24 24" aria-hidden="true">${icons[layer]}</svg></span>
       <div><small>空间分析 · 模拟</small><h1>${name[layer]}</h1></div>
@@ -42,6 +43,7 @@ function controls(layer:Metric,o:Options) {
       ${choices('metric',[['temperature','温度'],['humidity','湿度'],['particles','PM2.5'],['activity','活动']])}
       <p>${notes[layer]}</p>
       ${env}${members}
+      <div class="switches">${replay}</div>
     </section>
     <section class="panel-section field-view">
       <div class="section-label"><h2>观察视角</h2><span id="field-unit"></span></div>
@@ -90,7 +92,7 @@ export class LayerPanel {
       }
       if (d.sky) state.weather = d.sky as State['weather']
       if (d.switch) {
-        const key = d.switch as Switch|'motion'|'labels'|'contours'
+        const key = d.switch as Switch|'motion'|'labels'|'contours'|'replay'
         o[key] = !o[key]
       }
       switch (button.id) {

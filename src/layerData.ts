@@ -5,6 +5,10 @@ export type Metric = Exclude<Layer, 'none'>
 export type Room = typeof house.rooms[number]
 export const family = { senior: '老人', adult: '成人', child: '儿童' }
 export type Member = keyof typeof family
+export interface RouteStop { x: number; z: number; seconds: number }
+export const activityRoutes: Record<Member, RouteStop[]> = Object.fromEntries(
+  house.activity.map(({ resident, points }) => [resident, points.map(([x, z, seconds]) => ({ x, z, seconds }))]),
+) as Record<Member, RouteStop[]>
 export const palettes = {
   temperature: ['#275bc9', '#40bede', '#9bdfa8', '#ffbf52', '#df4633'],
   humidity: ['#e7f7ed', '#80e1e2', '#30aacd', '#2867cc', '#333582'],
@@ -18,7 +22,7 @@ export type Switch = keyof typeof devices
 export function layerDefaults() {
   return {
     cooling: false, cooking: false, shower: false, vent: false, hood: false, purifier: false,
-    opacity: 74, labels: true, contours: true, motion: true,
+    opacity: 74, labels: true, contours: true, motion: true, replay: true,
     member: 'all' as Member | 'all',
     split: 50, focus: '', comparing: false,
   }

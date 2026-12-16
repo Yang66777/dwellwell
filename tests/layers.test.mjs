@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { initialState, rooms, sunlight, weather } from '../src/simulation.ts'
-import { layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
+import { activityRoutes, layerDefaults, scenario, roomField, roomStops, family } from '../src/layerData.ts'
 
 function sample(id, layer, opts = {}, overrides = {}) {
   const state = {...initialState(), ...overrides}
@@ -65,4 +65,18 @@ test('房间累计时长按成员相加，局部热度不受时间和天气影�
   assert.equal(at({}), at({}, {time:6, weather:'rain', paused:true}))
   const combined = Object.keys(family).reduce((sum, member) => sum + at({member}), 0)
   assert.ok(Math.abs(combined - at({})) < 1e-9)
+})
+
+test('路线回放成员与停留记录一致，轨迹点均落在房间内', () => {
+  assert.equal(layerDefaults().replay, true)
+  for (const member of Object.keys(family)) {
+    const stops = activityRoutes[member]
+    assert.ok(stops.length >= 3)
+    for (const p of stops) {
+      const room = rooms.find(({bounds:[x0,z0,x1,z1]}) => p.x >= x0 && p.x <= x1 && p.z >= z0 && p.z <= z1)
+      assert.ok(room, `${member} 轨迹点 (${p.x},${p.z}) 落在房间外`)
+    }
+    const recorded = rooms.reduce((n, room) => n + roomStops(room.id, member).length, 0)
+    assert.equal(stops.length, recorded)
+  }
 })

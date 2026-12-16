@@ -171,6 +171,7 @@ input[type="range"] { width: 100%; accent-color: #56825b; margin: 0; }
 .lines-legend { display: flex; gap: 13px; font-size: 11px; color: var(--muted); margin: 9px 0; }
 .lines-legend i { display: inline-block; vertical-align: middle; width: 11px; height: 3px; border-radius: 3px; background: #28c890; }
 .lines-legend span:nth-child(2) i { background: #f5ab4f; }
+.lines-legend span:nth-child(3) i { background: #5b8def; }
 details { font-size: 11px; color: var(--muted); }
 details p { margin-top: 5px; margin-bottom: 0; }
 .readings { margin: 0; font-size: 12px; }

@@ -154,6 +154,9 @@ export class HouseScene {
     [5.68,1.47,-3.48],[5.68,1.45,.14],[3.7,1.45,.14]], 0x28c890)
   private readonly gridFlow = new Flow([[7.78,1.92,4.28],[6.68,1.92,4.28],[6.68,1.42,-1.43],
     [6.15,1.42,-1.43],[6.15,1.42,.60],[3.7,1.42,.60]], 0xf5ab4f)
+  // 光伏发电超出家庭负载时，余电反向送回电网。
+  private readonly exportFlow = new Flow([[3.7,1.42,.60],[6.15,1.42,.60],[6.15,1.42,-1.43],
+    [6.68,1.42,-1.43],[6.68,1.92,4.28],[7.78,1.92,4.28]], 0x5b8def)
   private readonly rainFlow = new Flow([[-2.47,5.68,.62],[-2.47,3.26,4.54],[-6.90,3.20,4.54],
     [-6.90,.51,4.50],[-6.90,.51,3.71],[-7.33,.73,3.71]], 0x4bc6ed)
   private readonly irrigationFlow = new Flow([[-7.33,.25,4.07],[-7.76,.23,4.08],[-7.77,.14,5.15],
@@ -236,7 +239,7 @@ export class HouseScene {
     this.alarmLight.visible = false
     this.waterGauge.position.set(-7.33, .39, 4.045)
     this.world.add(ground, this.sun, this.sun.target, this.fill, this.alarmLight,
-      this.pvFlow.group, this.gridFlow.group, this.rainFlow.group, this.irrigationFlow.group,
+      this.pvFlow.group, this.gridFlow.group, this.exportFlow.group, this.rainFlow.group, this.irrigationFlow.group,
       this.poolAlarm.group, this.rain.drops, this.rain.ripples, this.smoke.group, this.waterGauge,
       ...this.roomLights.map(fixture => fixture.light))
     this.world.add(this.analysis.group, this.halo)
@@ -369,6 +372,7 @@ export class HouseScene {
     const result = energy(state)
     this.pvFlow.group.visible = state.mode === 'green' && result.fromSolar > .02
     this.gridFlow.group.visible = state.mode === 'green' && result.grid > .02
+    this.exportFlow.group.visible = state.mode === 'green' && result.surplus > .02
     this.rainFlow.group.visible = state.mode === 'green' && rainy
     for (const [mesh, original] of this.materialDefaults) {
       mesh.material.color.copy(original.color)
@@ -906,7 +910,7 @@ export class HouseScene {
     const door = this.deck.get('GarageDoor')
     if (door) door.rotation.x = -this.garageClose * Math.PI / 2
     this.updateWater(step)
-    for (const flow of [this.pvFlow, this.gridFlow, this.rainFlow, this.irrigationFlow, this.poolAlarm]) flow.update(seconds)
+    for (const flow of [this.pvFlow, this.gridFlow, this.exportFlow, this.rainFlow, this.irrigationFlow, this.poolAlarm]) flow.update(seconds)
     this.camera.updateMatrixWorld()
     this.activeCamera = this.camera
     if (this.view === 'plan' && !this.tween && this.state.layer !== 'none') {
